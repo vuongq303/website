@@ -1,21 +1,19 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { createRoot } from 'react-dom/client';
+'use client';
+
+import { useEffect, useRef, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import {
-  Activity, AudioLines, Captions, Check, ChevronDown, ChevronRight, CircleAlert,
-  Clapperboard, CloudUpload, Cpu, Download, FileVideo, Film, FolderOpen, Gauge, HardDrive,
-  History, Languages, ListMusic, LoaderCircle, Monitor, Pause, Play, Plus, RefreshCw,
-  Settings2, ShieldCheck, SlidersHorizontal, Sparkles, Timer, Volume2, VolumeX, Waves, X,
+  Activity, Captions, Check, ChevronDown, CircleAlert, CloudUpload, Download, FileVideo,
+  Film, Languages, LoaderCircle, Pause, Play, Plus, RefreshCw, Settings2, SlidersHorizontal,
+  Sparkles, Timer, X,
 } from 'lucide-react';
-import { api, downloadUrl, upload } from './api.js';
-import { Mixer } from './mixer.jsx';
-import { Timeline } from './timeline.jsx';
-import './style.css';
+import { api, downloadUrl, upload } from '../api.js';
+import { Mixer } from '../mixer.jsx';
+import { Timeline } from '../timeline.jsx';
+import { useEventFeed } from './feed.js';
+import { CardHeading, dateLabel, StatePill, timeLabel } from './shared.jsx';
 
 const SUPPORTED = /\.(mp4|mkv|avi|mov|webm)$/i;
-const STATES = {
-  draft: 'Bản nháp', queued: 'Đang chờ', running: 'Đang xử lý', paused: 'Đã tạm dừng',
-  review: 'Chờ duyệt', completed: 'Hoàn tất', cancelled: 'Đã hủy', failed: 'Có lỗi',
-};
 const STAGES = {
   queued: 'Đang chờ đến lượt', probe: 'Phân tích video', extract: 'Tách đường âm thanh', separate: 'Tách âm thanh',
   transcribe: 'Nhận diện lời thoại', diarize: 'Phân biệt người nói', translate: 'Dịch lời thoại',
@@ -31,35 +29,6 @@ const LANGUAGES = [
 const LEVELS = { dialogue: 0, music: 100, effects: 100, translated: 100 };
 const DEFAULT_OPTIONS = { language: 'auto', audio_stream: null, device: 'auto', separation: 'auto', review: true, diarize: false };
 const DEFAULT_EXPORT = { format: 'mp4', subtitle_mode: 'sidecar', keep_original: false };
-const DECORATIVE_BARS = [3, 4, 7, 15, 10, 6, 16, 28, 18, 11, 22, 36, 46, 26, 17, 31, 53, 67, 47, 25, 41, 60, 76, 58, 27, 38, 66, 52, 31, 14, 26, 38, 22, 10, 16, 23, 13, 8, 5, 3];
-const dateFormat = new Intl.DateTimeFormat('vi-VN', { dateStyle: 'short', timeStyle: 'short' });
-
-function timeLabel(seconds) {
-  if (!Number.isFinite(seconds)) return '—';
-  const total = Math.floor(seconds);
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor(total / 60) % 60;
-  const remainder = total % 60;
-  return [hours > 0 ? hours : null, String(minutes).padStart(2, '0'), String(remainder).padStart(2, '0')].filter((part) => part !== null).join(':');
-}
-
-function dateLabel(value) {
-  if (!value) return '—';
-  const date = new Date(typeof value === 'number' && value < 1e12 ? value * 1000 : value);
-  return Number.isNaN(date.valueOf()) ? '—' : dateFormat.format(date);
-}
-
-function stateLabel(job) {
-  return STATES[job.state] || job.state;
-}
-
-function StatePill({ job }) {
-  return <span className={`state-pill state-${job.state}`}><i />{stateLabel(job)}</span>;
-}
-
-function CardHeading({ icon: Icon, title, children }) {
-  return <div className="card-heading"><div className="heading-icon"><Icon size={19} /></div><h2>{title}</h2>{children}</div>;
-}
 
 function SelectField({ id, label, value, onChange, children, disabled, icon: Icon }) {
   return <label className="field" htmlFor={id}>
@@ -76,45 +45,7 @@ function Checkbox({ children, checked, onChange, disabled }) {
   return <label className="checkbox-row"><input type="checkbox" checked={checked} onChange={onChange} disabled={disabled} /><span>{children}</span></label>;
 }
 
-function Sidebar({ page, navigate, health }) {
-  const items = [
-    { id: 'workspace', label: 'Không gian làm việc', icon: Clapperboard },
-    { id: 'history', label: 'Lịch sử xử lý', icon: History },
-    { id: 'system', label: 'Hệ thống', icon: Settings2 },
-  ];
-  return <aside className="sidebar">
-    <button className="brand" onClick={() => navigate('workspace')} aria-label="VietDub, trang chủ">
-      <span className="brand-icon"><AudioLines size={24} strokeWidth={2.3} /></span>
-      <span><strong>VietDub<span className="brand-period">.</span></strong><small>AI Video Translator</small></span>
-    </button>
-    <nav aria-label="Điều hướng chính" className="navigation">
-      {items.map(({ id, label, icon: Icon }) => (
-        <button key={id} className={page === id ? 'nav-button active' : 'nav-button'} onClick={() => navigate(id)} aria-current={page === id ? 'page' : undefined}>
-          <Icon size={19} strokeWidth={1.8} /><span>{label}</span>
-        </button>
-      ))}
-    </nav>
-    <div className="sidebar-bottom">
-      <div className="sidebar-status">
-        <span className="sidebar-status-icon"><Monitor size={17} /></span>
-        <span><strong>Môi trường cục bộ</strong><small><i className={health?.status === 'ok' ? 'live-dot' : 'muted-dot'} />{health?.status === 'ok' ? 'Đã kết nối' : health ? 'Cần kiểm tra' : 'Chưa kết nối'}</small></span>
-      </div>
-    </div>
-  </aside>;
-}
-
-function Hero() {
-  return <section className="hero">
-    <div className="hero-copy">
-      <div className="hero-tag"><Sparkles size={13} /> AI VIDEO TRANSLATOR</div>
-      <h1>Dịch &amp; lồng tiếng video</h1>
-      <p>Chuyển lời thoại trong video sang tiếng Việt bằng AI chạy trên máy của bạn.</p>
-    </div>
-    <div className="hero-wave" aria-hidden="true">{DECORATIVE_BARS.map((height, index) => <i key={index} style={{ '--height': `${height}px`, '--strength': 0.13 + height / 110 }} />)}</div>
-  </section>;
-}
-
-function UploadCard({ onFile, uploading, uploadProgress, busy }) {
+function UploadCard({ onFile, onPause, onResume, uploading, resumable, uploadProgress, busy }) {
   const input = useRef(null);
   const [dragged, setDragged] = useState(false);
   return <section className="card upload-card">
@@ -131,8 +62,12 @@ function UploadCard({ onFile, uploading, uploadProgress, busy }) {
     >
       <span className="upload-icon">{uploading ? <LoaderCircle className="spin" size={30} /> : <CloudUpload size={32} strokeWidth={1.65} />}</span>
       <h3>{uploading ? (uploadProgress === 100 ? 'Đang phân tích video' : 'Đang tải video lên') : 'Kéo thả video vào đây'}</h3>
-      {uploading ? <progress className="upload-progress" aria-label="Tiến độ tải lên" value={uploadProgress} max={100} /> : <>
-        <p>hoặc chọn một tệp trên máy tính</p>
+      {uploading ? <>
+        <progress className="upload-progress" aria-label="Tiến độ tải lên" value={uploadProgress} max={100} />
+        <button className="button quiet" type="button" onClick={onPause}><Pause size={16} /> Tạm dừng tải lên</button>
+      </> : <>
+        <p>{resumable ? 'Phần đã tải được giữ trên máy chủ.' : 'hoặc chọn một tệp trên máy tính'}</p>
+        {resumable && <button className="button secondary" type="button" onClick={onResume} disabled={busy}><Play size={16} /> Tiếp tục tải lên</button>}
         <button className="button primary" type="button" onClick={() => input.current?.click()} disabled={busy}><Plus size={17} /> Chọn video</button>
       </>}
       <div className="file-types" aria-label="Định dạng hỗ trợ">{['MP4', 'MKV', 'AVI', 'MOV', 'WEBM'].map((format) => <span key={format}>{format}</span>)}</div>
@@ -219,32 +154,19 @@ function JobProgress({ job, action, busy }) {
   const logs = job.logs || [];
   return <section className="card progress-card">
     <CardHeading icon={Activity} title="Tiến trình xử lý"><StatePill job={job} /></CardHeading>
-    <div className="progress-head"><strong>{STAGES[job.stage] || job.stage || stateLabel(job)}</strong><span>{actualProgress.toLocaleString('vi-VN', { maximumFractionDigits: 1 })}%</span></div>
+    <div className="progress-head"><strong>{STAGES[job.stage] || job.message || 'Đang chờ cập nhật'}</strong><span>{actualProgress.toLocaleString('vi-VN', { maximumFractionDigits: 1 })}%</span></div>
     <progress value={actualProgress} max={100} aria-label="Tiến trình xử lý" />
     <div className="progress-meta"><span><Timer size={15} /> Đã xử lý {timeLabel(job.processed_seconds)}</span>{job.metadata?.duration > 0 && <span>Tổng thời lượng {timeLabel(job.metadata.duration)}</span>}</div>
+    <div className="progress-meta progress-timing">
+      {Number.isFinite(job.elapsed_seconds) && <span>Đã chạy {timeLabel(job.elapsed_seconds)}</span>}
+      {Number.isFinite(job.eta_seconds) && <span>Còn khoảng {timeLabel(job.eta_seconds)}</span>}
+      {Number.isFinite(job.queue_position) && <span>Vị trí hàng đợi {job.queue_position}</span>}
+    </div>
     {job.pending_action && <p className="job-notice">Đang chờ hoàn tất bước hiện tại để {job.pending_action === 'pause' ? 'tạm dừng' : 'hủy'}.</p>}
     {job.message && <p className="job-notice">{job.message}</p>}
     {job.error && <p role="alert" className="error-line"><CircleAlert size={17} /> {job.error}</p>}
     {actions.length > 0 && <div className="action-row">{actions.map(([label, Icon, value]) => <button className={`button ${value === 'cancel' ? 'quiet' : 'secondary'}`} key={value} type="button" onClick={() => action(value)} disabled={busy || Boolean(job.pending_action)}><Icon size={16} />{label}</button>)}</div>}
     {logs.length > 0 && <details className="logs"><summary>Nhật ký xử lý</summary><ul>{logs.map((log, index) => <li key={`${log.time}-${index}`}><time>{dateLabel(log.time)}</time><span>{log.message}</span></li>)}</ul></details>}
-  </section>;
-}
-
-function JobsTable({ jobs, open, history, showHistory, loading }) {
-  return <section className="card jobs-card">
-    <CardHeading icon={ListMusic} title={history ? 'Tất cả tác vụ' : 'Tác vụ gần đây'}>
-      {!history && jobs.length > 0 && <button className="button quiet compact" type="button" onClick={showHistory}>Xem tất cả <ChevronRight size={16} /></button>}
-    </CardHeading>
-    {jobs.length === 0 ? <div className="empty-jobs">
-      <span className="empty-icon">{loading ? <LoaderCircle className="spin" size={22} /> : <FolderOpen size={24} strokeWidth={1.65} />}</span>
-      <div><strong>{loading ? 'Đang tải tác vụ' : 'Chưa có tác vụ nào'}</strong><p>{loading ? 'Đang đọc hàng đợi trên máy.' : 'Video bạn tải lên sẽ xuất hiện tại đây.'}</p></div>
-    </div> : <ul className="jobs-list">
-      {(history ? jobs : jobs.slice(0, 5)).map((job) => <li key={job.id}>
-        <button type="button" onClick={() => open(job.id)}>
-          <span className="recent-icon"><Film size={18} /></span><span className="recent-name"><strong title={job.name}>{job.name}</strong><small>{dateLabel(job.created_at)}</small></span><StatePill job={job} /><ChevronRight size={17} />
-        </button>
-      </li>)}
-    </ul>}
   </section>;
 }
 
@@ -269,110 +191,38 @@ function ExportCard({ job, value, setValue, onExport, busy }) {
   </section>;
 }
 
-function SystemPage({ health, reload, loading }) {
-  const disk = health?.disk?.free_bytes;
-  const availability = (value) => value ? 'Sẵn sàng' : 'Chưa sẵn sàng';
-  const label = (value) => value ? 'ready' : 'unavailable';
-  const entries = [
-    [Monitor, 'FFmpeg', availability(health?.ffmpeg), label(health?.ffmpeg)],
-    [Activity, 'FFprobe', availability(health?.ffprobe), label(health?.ffprobe)],
-    [Cpu, 'Thiết bị xử lý', health?.gpu?.available ? (health.gpu.name || 'GPU NVIDIA (CUDA)') : 'CPU', ''],
-    [HardDrive, 'Dung lượng trống', Number.isFinite(disk) ? `${(disk / (1024 ** 3)).toLocaleString('vi-VN', { maximumFractionDigits: 1 })} GiB` : 'Chưa xác định', ''],
-    [Languages, 'Ollama Qwen', health?.ollama?.installed ? health.ollama.model : 'Chưa tải mô hình', label(health?.ollama?.installed)],
-    [Waves, 'Tách âm thanh bằng AI', availability(health?.separation), label(health?.separation)],
-    [Volume2, 'Phân biệt người nói', availability(health?.diarization), label(health?.diarization)],
-  ];
-  return <section className="card system-card">
-    <CardHeading icon={Monitor} title="Môi trường xử lý"><button type="button" className="button quiet compact" disabled={loading} onClick={reload}><RefreshCw size={16} className={loading ? 'spin' : ''} /> Kiểm tra lại</button></CardHeading>
-    <ul className="system-list">{entries.map(([Icon, name, value, className]) => <li key={name}><Icon size={19} /><strong>{name}</strong><span className={className}>{value}</span></li>)}</ul>
-  </section>;
-}
-
-function App() {
-  const [page, setPage] = useState('workspace');
-  const [jobs, setJobs] = useState([]);
-  const [selected, setSelected] = useState(null);
-  const [health, setHealth] = useState(null);
-  const [voices, setVoices] = useState([]);
-  const [options, setOptions] = useState(DEFAULT_OPTIONS);
-  const [exportOptions, setExportOptions] = useState(DEFAULT_EXPORT);
-  const [levels, setLevels] = useState(LEVELS);
+export default function Workspace({ userId, initialJob, health, voices }) {
+  const router = useRouter();
+  const [selected, setSelected] = useState(initialJob?.id || null);
+  const [job, setJob] = useState(initialJob);
+  const [options, setOptions] = useState({ ...DEFAULT_OPTIONS, ...initialJob?.options });
+  const [exportOptions, setExportOptions] = useState({
+    format: initialJob?.options?.format || DEFAULT_EXPORT.format,
+    subtitle_mode: initialJob?.options?.subtitle_mode || DEFAULT_EXPORT.subtitle_mode,
+    keep_original: initialJob?.options?.keep_original ?? DEFAULT_EXPORT.keep_original,
+  });
+  const [levels, setLevels] = useState({ ...LEVELS, ...initialJob?.options?.levels });
   const [uploading, setUploading] = useState(false);
+  const [resumable, setResumable] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
-  const [loadingJobs, setLoadingJobs] = useState(true);
-  const [loadingHealth, setLoadingHealth] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [connection, setConnection] = useState('connecting');
   const video = useRef(null);
   const timeline = useRef(null);
-  const job = jobs.find((item) => item.id === selected);
-  const selectedId = useRef(null);
-  selectedId.current = selected;
-  const updating = useRef(false);
-  const interacting = useRef(false);
-
-  const refresh = useCallback(async (signal) => {
-    if (updating.current || interacting.current) return;
-    updating.current = true;
-    try {
-      const id = selectedId.current;
-      const [data, detail] = await Promise.all([
-        api.jobs(signal), id ? api.job(id, signal).catch(() => null) : null,
-      ]);
-      if (!interacting.current) setJobs((current) => (data.jobs || []).map((item) => {
-        if (item.id === detail?.id) return detail;
-        const previous = current.find((entry) => entry.id === item.id);
-        return previous?.logs ? { ...item, logs: previous.logs } : item;
-      }));
-    } catch (failure) {
-      if (failure.name !== 'AbortError' && !interacting.current) setError(failure.message);
-    } finally {
-      updating.current = false;
-      if (!signal?.aborted) setLoadingJobs(false);
-    }
-  }, []);
-
-  const refreshHealth = useCallback(async (signal) => {
-    setLoadingHealth(true);
-    const checks = await Promise.allSettled([api.health(signal), api.voices(signal)]);
-    if (signal?.aborted) return;
-    if (checks[0].status === 'fulfilled') setHealth(checks[0].value);
-    else setHealth(null);
-    if (checks[1].status === 'fulfilled') setVoices(checks[1].value.voices || []);
-    setLoadingHealth(false);
-  }, []);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    refresh(controller.signal);
-    refreshHealth(controller.signal);
-    const timer = setInterval(() => refresh(controller.signal), 1800);
-    return () => { clearInterval(timer); controller.abort(); };
-  }, [refresh, refreshHealth]);
-
-  const mergeJob = (next) => {
-    if (next?.id) setJobs((current) => [next, ...current.filter((item) => item.id !== next.id)]);
-  };
-
-  function openJob(id) {
-    const next = jobs.find((item) => item.id === id);
-    setOptions({ ...DEFAULT_OPTIONS, ...(next?.options || {}) });
-    const saved = next?.options || {};
-    setExportOptions({ format: saved.format ?? DEFAULT_EXPORT.format, subtitle_mode: saved.subtitle_mode ?? DEFAULT_EXPORT.subtitle_mode, keep_original: saved.keep_original ?? DEFAULT_EXPORT.keep_original });
-    setLevels({ ...LEVELS, ...saved.levels });
-    setSelected(id);
-    setPage('workspace');
-    setError('');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  }
+  const currentUpload = useRef(null);
+  const fileRef = useRef(null);
+  useEventFeed(selected ? `/api/jobs/${selected}/events` : null, 'job', setJob, setConnection);
+  useEffect(() => () => currentUpload.current?.abort(), []);
 
   function newProject() {
+    setJob(null);
     setSelected(null);
     setOptions(DEFAULT_OPTIONS);
     setLevels(LEVELS);
     setExportOptions(DEFAULT_EXPORT);
     setError('');
-    setPage('workspace');
+    router.replace('/');
   }
 
   async function onFile(file) {
@@ -381,35 +231,45 @@ function App() {
       setError('Hãy chọn video MP4, MKV, AVI, MOV hoặc WEBM.');
       return;
     }
+    if (file.size === 0) {
+      setError('Tệp video không có dữ liệu.');
+      return;
+    }
+    const controller = new AbortController();
+    currentUpload.current = controller;
+    fileRef.current = file;
     setUploadProgress(0);
     setUploading(true);
-    interacting.current = true;
+    setResumable(false);
     try {
-      const next = await upload(file, setUploadProgress);
-      mergeJob(next);
+      const next = await upload(file, userId, {
+        onBytes: (offset) => setUploadProgress(Math.floor(offset / file.size * 100)),
+        signal: controller.signal,
+      });
+      setJob(next);
       setSelected(next.id);
+      router.replace(`/?job=${next.id}`);
     } catch (failure) {
-      setError(failure.message);
+      setResumable(true);
+      if (failure.name !== 'AbortError') setError(failure.message);
     } finally {
+      currentUpload.current = null;
       setUploading(false);
-      interacting.current = false;
     }
   }
 
   async function act(action, body, flushTimeline = false) {
-    if (!job || interacting.current) return;
-    interacting.current = true;
+    if (!job || busy) return;
     setBusy(true);
     setError('');
     try {
       if (flushTimeline && timeline.current) await timeline.current();
       const next = await api.action(job.id, action, body);
-      mergeJob(next);
+      setJob(next);
     } catch (failure) {
       setError(failure.message);
     } finally {
       setBusy(false);
-      interacting.current = false;
     }
   }
 
@@ -418,35 +278,26 @@ function App() {
     video.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
   }
 
-  const editAllowed = job && ['review', 'completed'].includes(job.state);
-  const showMixer = job && (job.state === 'draft' || ['dialogue', 'music', 'effects', 'translated'].some((key) => job.files?.[key]));
-  return <div className="app-shell">
-    <Sidebar page={page} navigate={setPage} health={health} />
-    <div className="app-main">
-      <header className="topbar">
-        <span className="topbar-path"><Clapperboard size={17} /> <span>VietDub</span><ChevronRight size={14} /><strong>{{ workspace: 'Không gian làm việc', history: 'Lịch sử xử lý', system: 'Hệ thống' }[page]}</strong></span>
-        <span className="local-chip"><ShieldCheck size={15} /> Xử lý cục bộ</span>
-      </header>
-      <main className="content">
-        {error && <div className="app-error" role="alert"><CircleAlert size={19} /><span>{error}</span><button className="icon-button" type="button" aria-label="Đóng thông báo" onClick={() => setError('')}><X size={16} /></button></div>}
-        {page === 'workspace' && <>
-          <Hero />
-          <div className="workspace-grid">
-            {job ? <SourceCard key={job.id} job={job} video={video} selectNew={newProject} /> : <UploadCard onFile={onFile} uploading={uploading} uploadProgress={uploadProgress} busy={busy || uploading} />}
-            <SettingsCard options={options} setOptions={setOptions} job={job} health={health} onStart={() => act('start', { ...options, ...exportOptions, levels })} busy={busy || uploading} />
-          </div>
-          {job && <JobProgress job={job} action={act} busy={busy} />}
-          {showMixer && <Mixer key={job.id} files={job.files || {}} levels={levels} setLevels={setLevels} />}
-          {editAllowed && <Timeline key={job.id} job={job} voices={voices} seek={seek} busy={busy} saveRef={timeline} />}
-          {editAllowed && <ExportCard job={job} value={exportOptions} setValue={setExportOptions} onExport={() => act('render', { ...exportOptions, levels }, true)} busy={busy} />}
-          <JobsTable jobs={jobs} open={openJob} showHistory={() => setPage('history')} loading={loadingJobs} />
-        </>}
-        {page === 'history' && <><div className="page-heading"><div><h1>Lịch sử xử lý</h1><p>Xem trạng thái và mở lại video đã tải lên.</p></div><button type="button" className="button primary" onClick={newProject}><Plus size={17} /> Video mới</button></div><JobsTable jobs={jobs} open={openJob} loading={loadingJobs} history /></>}
-        {page === 'system' && <><div className="page-heading"><div><h1>Hệ thống</h1><p>Kiểm tra thiết bị, thư viện và mô hình AI trên máy.</p></div></div><SystemPage health={health} reload={() => refreshHealth()} loading={loadingHealth} /></>}
-        <footer className="page-footer"><span>VietDub</span><span><Gauge size={15} /> {health?.gpu?.available ? 'NVIDIA CUDA' : 'CPU'}<i />{health?.ffmpeg ? 'FFmpeg sẵn sàng' : 'FFmpeg chưa sẵn sàng'}</span></footer>
-      </main>
-    </div>
-  </div>;
-}
+  function start() {
+    const { language, audio_stream, device, separation, review, diarize, dialogue_stream, music_stream, effects_stream } = options;
+    act('start', { language, audio_stream, device, separation, review, diarize, dialogue_stream, music_stream, effects_stream, ...exportOptions, levels });
+  }
 
-createRoot(document.getElementById('root')).render(<App />);
+  const editable = job && ['review', 'completed'].includes(job.state);
+  const showMixer = job && (job.state === 'draft' || ['dialogue', 'music', 'effects', 'translated'].some((key) => job.files?.[key]));
+  return <>
+    {error && <div className="app-error" role="alert"><CircleAlert size={19} /><span>{error}</span><button className="icon-button" type="button" aria-label="Đóng thông báo" onClick={() => setError('')}><X size={16} /></button></div>}
+    <div className="workspace-grid">
+      {job ? <SourceCard key={job.id} job={job} video={video} selectNew={newProject} /> : <UploadCard
+        onFile={onFile} uploading={uploading} resumable={resumable} uploadProgress={uploadProgress} busy={busy || uploading}
+        onPause={() => currentUpload.current?.abort()} onResume={() => fileRef.current && onFile(fileRef.current)}
+      />}
+      <SettingsCard options={options} setOptions={setOptions} job={job} health={health} onStart={start} busy={busy || uploading} />
+    </div>
+    {job && connection === 'reconnecting' && <p className="feed-note" role="status">Đang kết nối lại với tiến trình trên máy chủ.</p>}
+    {job && <JobProgress job={job} action={act} busy={busy} />}
+    {showMixer && <Mixer key={job.id} files={job.files || {}} levels={levels} setLevels={setLevels} />}
+    {editable && <Timeline key={job.id} job={job} voices={voices} seek={seek} busy={busy} saveRef={timeline} />}
+    {editable && <ExportCard job={job} value={exportOptions} setValue={setExportOptions} onExport={() => act('render', { ...exportOptions, levels }, true)} busy={busy} />}
+  </>;
+}

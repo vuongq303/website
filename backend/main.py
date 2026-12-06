@@ -1,47 +1,67 @@
-"""Loopback-only application entry point."""
+"""Authenticated API. Video processing and synthesis are dispatched to workers."""
 
+from __future__ import annotations
+
+import asyncio
+import contextlib
 import json
 import logging
-import math
 import mimetypes
 import os
 import re
-import shutil
-import tempfile
-import threading
 import time
-from contextlib import asynccontextmanager, contextmanager
-from pathlib import Path
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
-from starlette.background import BackgroundTask
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.concurrency import run_in_threadpool
 
-from .store import Store, timestamp
-from .system import CORE_PROCESSING, DATA, FFMPEG, FFPROBE, ROOT, check_storage, gpu_status, health, processing_packages
+from . import uploads
+from .auth import AccountExists, Auth, InvalidAccount, SESSION_COOKIE, SESSION_MAX_AGE
+from .store import Store
+from .system import (
+    ORIGINALS, OUTPUT, WORK, check_storage, ensure_storage, health, resource_status,
+)
 
 LOGGER = logging.getLogger(__name__)
-DIST = ROOT / "frontend" / "dist"
-MEDIA_ROOT = DATA / "jobs"
-STORE = Store(DATA / "jobs.sqlite3")
-EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".webm"}
+STORE = Store()
+AUTH = Auth(STORE)
 STEM_FILES = {key: f"{key}.wav" for key in ("dialogue", "music", "effects", "translated", "mixed")}
 SUBTITLE_FILES = {key: f"subtitles.{key}" for key in ("srt", "vtt", "ass")}
-WAKE = threading.Event()
-STOP = threading.Event()
-MUTATION = threading.Lock()
-GPU_WORK = threading.Lock()
+SESSION_SECURE = os.getenv("SESSION_SECURE", "false").lower() in {"1", "true", "yes"}
+DEFAULT_ORIGINS = "http://127.0.0.1:8765,http://localhost:8765"
 
 
-class JobInterrupted(RuntimeError):
-    pass
+def parse_origin(value: str) -> str | None:
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username
+        or parsed.password or parsed.path not in {"", "/"} or parsed.query or parsed.fragment
+    ):
+        return None
+    host = parsed.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    expected_port = 443 if parsed.scheme == "https" else 80
+    return f"{parsed.scheme}://{host}" + (f":{port}" if port and port != expected_port else "")
 
+
+PUBLIC_ORIGINS = {
+    origin for value in os.getenv("PUBLIC_ORIGINS", DEFAULT_ORIGINS).split(",")
+    if (origin := parse_origin(value.strip())) is not None
+}
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
@@ -86,322 +106,524 @@ class VoicePreview(StrictModel):
     pitch: float = Field(0, ge=-12, le=12)
 
 
-@contextmanager
-def worker_lock():
-    """Ensure recovery and processing have a single owner even across processes."""
-    with (DATA / "worker.lock").open("a+b") as lock:
-        lock.seek(0, os.SEEK_END)
-        if lock.tell() == 0:
-            lock.write(b"\0")
-            lock.flush()
-        lock.seek(0)
+class Credentials(StrictModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: SecretStr = Field(min_length=1, max_length=256)
+
+
+class UploadStart(StrictModel):
+    filename: str = Field(min_length=1, max_length=512)
+    size: int = Field(gt=0, strict=True)
+
+
+async def expire_uploads():
+    while True:
         try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise RuntimeError(f"Một máy chủ khác đang sử dụng thư mục {DATA}.") from exc
-        yield
-
-
-def run_job(job):
-    from .pipeline import run
-
-    job_id = job["id"]
-    job_dir = MEDIA_ROOT / job_id
-    source = job_dir / job["source_name"]
-    last_change = None
-    last_update = 0.0
-    last_check = 0.0
-
-    def check(force=False):
-        nonlocal last_check
-        if STOP.is_set():
-            raise JobInterrupted("Đang dừng máy chủ.")
-        now = time.monotonic()
-        if force or now - last_check > 0.2:
-            last_check = now
-            current = STORE.get(job_id)
-            if current is None or current["control"]:
-                raise JobInterrupted("Đã nhận yêu cầu dừng xử lý.")
-
-    def report(stage, fraction, message, processed_seconds=None):
-        nonlocal last_change, last_update
-        check()
-        now = time.monotonic()
-        change = (stage, message)
-        if change != last_change or now - last_update >= 0.5 or fraction >= 1:
-            STORE.report(job_id, stage, max(0.0, min(100.0, 100 * fraction)), message, processed_seconds)
-            last_change, last_update = change, now
-
-    check_storage(source, job["metadata"]["duration"])
-    with GPU_WORK:
-        check(force=True)
-        result = run(job_dir, source, job["options"], report, check)
-        check(force=True)
-    state = result.pop("state")
-    if state not in {"review", "completed"}:
-        raise RuntimeError(f"Trạng thái xử lý không hợp lệ: {state}")
-    message = "Bản dịch đã sẵn sàng để chỉnh sửa." if state == "review" else "Đã tạo video và các tệp xuất."
-    STORE.finish(job_id, state, message, result=result)
-
-
-def worker():
-    while not STOP.is_set():
-        job = STORE.claim()
-        if not job:
-            WAKE.wait(0.5)
-            WAKE.clear()
-            continue
-        try:
-            run_job(job)
-        except JobInterrupted:
-            STORE.finish(job["id"], "queued", "Đã lưu tiến độ để tiếp tục khi máy chủ khởi động lại.")
-        except Exception as exc:
-            if STOP.is_set():
-                STORE.finish(job["id"], "queued", "Đã lưu tiến độ để tiếp tục khi máy chủ khởi động lại.")
-                return
-            LOGGER.exception("Processing failed for %s", job["id"])
-            error = str(exc).strip()[-4000:] or type(exc).__name__
-            STORE.finish(job["id"], "failed", f"Lỗi xử lý: {error}", error=error)
+            await run_in_threadpool(uploads.cleanup, STORE)
+        except Exception:
+            LOGGER.exception("Upload cleanup failed")
+        await asyncio.sleep(900)
 
 
 @asynccontextmanager
 async def lifespan(_app):
-    import asyncio
-
-    MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
-    with worker_lock():
-        STORE.initialize()
-        STOP.clear()
-        thread = threading.Thread(target=worker, name="video-translator-worker", daemon=True)
-        thread.start()
-        try:
-            yield
-        finally:
-            STOP.set()
-            WAKE.set()
-            await asyncio.to_thread(thread.join)
+    ensure_storage()
+    await run_in_threadpool(STORE.initialize)
+    await run_in_threadpool(AUTH.bootstrap_admin)
+    cleaner = asyncio.create_task(expire_uploads())
+    try:
+        yield
+    finally:
+        cleaner.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await cleaner
 
 
-app = FastAPI(title="AI Video Translator", lifespan=lifespan)
+app = FastAPI(title="AI Video Translator", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 @app.middleware("http")
-async def local_requests(request: Request, call_next):
-    if request.url.path.startswith("/api/"):
-        origin = request.headers.get("origin")
-        host = request.url.hostname
-        local_hosts = {"localhost", "127.0.0.1", "::1", "testserver"}
-        allowed_hosts = local_hosts | {
-            entry.strip().lower() for entry in os.getenv("VIDEO_TRANSLATOR_HOSTS", "").split(",") if entry.strip()
-        }
-        if host is None or host.lower() not in allowed_hosts:
-            return JSONResponse({"detail": "Máy chủ này chỉ nhận truy cập cục bộ."}, status_code=403)
-        if origin and urlsplit(origin).netloc.lower() != request.url.netloc.lower():
-            return JSONResponse({"detail": "Nguồn truy cập khác địa chỉ máy chủ."}, status_code=403)
-        if request.headers.get("sec-fetch-site") == "cross-site":
-            return JSONResponse({"detail": "Truy cập từ trang khác bị từ chối."}, status_code=403)
-    return await call_next(request)
+async def protect_requests(request: Request, call_next):
+    # Host routing and TLS terminate at Nginx. Only configured browser origins
+    # may write; an origin must also match the request's public Host header.
+    origin = request.headers.get("origin")
+    fetch_site = request.headers.get("sec-fetch-site")
+    if origin is not None:
+        normalized = parse_origin(origin)
+        host = request.headers.get("host", "")
+        candidates = {parse_origin(f"{scheme}://{host}") for scheme in ("http", "https")}
+        if not normalized or normalized not in PUBLIC_ORIGINS or normalized not in candidates:
+            return JSONResponse({"detail": "Nguồn truy cập chưa được cấu hình."}, status_code=403)
+    if fetch_site == "cross-site" or (
+        request.method not in {"GET", "HEAD", "OPTIONS"} and origin is None and fetch_site == "same-site"
+    ):
+        return JSONResponse({"detail": "Truy cập từ trang khác bị từ chối."}, status_code=403)
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
-def require_job(job_id, logs=False):
-    if not re.fullmatch(r"[0-9a-f]{32}", job_id):
-        raise HTTPException(404, "Không tìm thấy tác vụ.")
-    job = STORE.get(job_id, logs=logs)
+@app.exception_handler(RequestValidationError)
+async def invalid_request(_request, exc):
+    # Pydantic validation reports can otherwise echo untrusted input and credentials.
+    errors = [{"loc": error["loc"], "msg": error["msg"], "type": error["type"]} for error in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": errors})
+
+
+def require_user(request: Request):
+    token = request.cookies.get(SESSION_COOKIE)
+    user = AUTH.authenticate(token) if token else None
+    if not user:
+        raise HTTPException(401, "Phiên đăng nhập đã hết hạn. Hãy đăng nhập lại.")
+    return user
+
+
+CurrentUser = Annotated[dict, Depends(require_user)]
+
+
+def require_admin(user: CurrentUser):
+    if user["role"] != "admin":
+        raise HTTPException(403, "Tài khoản quản trị mới có quyền truy cập.")
+    return user
+
+
+Admin = Annotated[dict, Depends(require_admin)]
+
+
+def set_session(response: Response, token: str) -> None:
+    response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_MAX_AGE, httponly=True,
+                        secure=SESSION_SECURE, samesite="lax", path="/")
+
+
+@app.get("/api/ready")
+def ready():
+    return {"status": "ok"}
+
+
+@app.post("/api/auth/register", status_code=201)
+def register(body: Credentials, response: Response):
+    password = body.password.get_secret_value()
+    try:
+        AUTH.register(body.email, password)
+    except InvalidAccount as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except AccountExists as exc:
+        raise HTTPException(409, "Email đã được đăng ký.") from exc
+    authenticated = AUTH.login(body.email, password)
+    if authenticated is None:
+        raise HTTPException(503, "Tài khoản đã tạo. Vui lòng đăng nhập lại.")
+    user, token = authenticated
+    set_session(response, token)
+    return user
+
+
+@app.post("/api/auth/login")
+def login(body: Credentials, response: Response):
+    authenticated = AUTH.login(body.email, body.password.get_secret_value())
+    if authenticated is None:
+        raise HTTPException(401, "Email hoặc mật khẩu không đúng.")
+    user, token = authenticated
+    set_session(response, token)
+    return user
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request, response: Response):
+    token = request.cookies.get(SESSION_COOKIE)
+    if token:
+        AUTH.logout(token)
+    response.delete_cookie(SESSION_COOKIE, httponly=True, secure=SESSION_SECURE, path="/", samesite="lax")
+    return {"ok": True}
+
+
+@app.get("/api/me")
+def me(user: CurrentUser):
+    return user
+
+
+def require_job(job_id, user, *, logs=False):
+    uploads.validate_id(job_id, "Không tìm thấy tác vụ.")
+    job = STORE.get(job_id, logs=logs, owner_id=user["id"])
     if job is None:
         raise HTTPException(404, "Không tìm thấy tác vụ.")
     return job
 
 
 def file_paths(job):
-    job_dir = MEDIA_ROOT / job["id"]
-    files = {"source": job_dir / job["source_name"]}
-    files.update({key: job_dir / filename for key, filename in STEM_FILES.items()})
-    files.update({key: job_dir / filename for key, filename in SUBTITLE_FILES.items()})
-    if not (job_dir / "stems.json").is_file():
-        for key in ("dialogue", "music", "effects"):
-            files.pop(key, None)
-    if job["state"] == "completed":
-        extension = job["options"].get("format", "mp4")
-        files["output"] = job_dir / f"output.{extension}"
-    if job["state"] in {"queued", "running"}:
-        for key in (*SUBTITLE_FILES, "translated", "mixed"):
-            files.pop(key, None)
+    job_id = job["id"]
+    work = WORK / job_id
+    output = OUTPUT / job_id
+    files = {}
+    if (job.get("metadata") or {}).get("width"):
+        files["source"] = ORIGINALS / job_id / job["source_name"]
+    if (work / "stems.json").is_file():
+        files.update({key: work / STEM_FILES[key] for key in ("dialogue", "music", "effects")})
+    if job["state"] not in {"queued", "running"}:
+        files.update({key: work / STEM_FILES[key] for key in ("translated", "mixed")})
+        if job["state"] == "completed":
+            files.update({key: output / filename for key, filename in SUBTITLE_FILES.items()})
+            extension = job["options"].get("format", "mp4")
+            files["output"] = output / f"output.{extension}"
     return {key: path for key, path in files.items() if path.is_file()}
 
 
-def describe(job):
-    result = {key: value for key, value in job.items() if key not in {"source_name", "queued_at", "control"}}
-    result["pending_action"] = job["control"]
+def safe_log(message):
+    if not isinstance(message, str):
+        return message
+    # FFmpeg/model diagnostics are useful in the UI; private paths and deploy
+    # credentials belong only in server logs.
+    for variable in ("DATABASE_URL", "CELERY_BROKER_URL", "ADMIN_PASSWORD", "HF_TOKEN", "VIDEO_TRANSLATOR_DATA"):
+        if value := os.getenv(variable):
+            message = message.replace(value, "[ẩn]")
+    return re.sub(r"(?i)\b(https?://[^\s?]+)\?[^\s]+", r"\1?[ẩn]", message)
+
+
+def public_job(job, queue_position=None):
+    keys = ("id", "name", "state", "stage", "progress", "processed_seconds", "message", "error",
+            "options", "metadata", "created_at", "updated_at", "result")
+    result = {key: job.get(key) for key in keys}
+    result["message"] = safe_log(result["message"])
+    result["error"] = safe_log(result["error"])
+    result["pending_action"] = job.get("control")
     result["files"] = {key: f"/api/jobs/{job['id']}/files/{key}" for key in file_paths(job)}
+    result["queue_position"] = queue_position
+    result["elapsed_seconds"] = round(job.get("elapsed_seconds") or 0)
+    result["eta_seconds"] = export_eta(job)
+    if "logs" in job:
+        result["logs"] = [{"time": item["time"], "message": safe_log(item["message"])} for item in job["logs"]]
+    if "stages" in job:
+        result["stages"] = [
+            {key: item[key] for key in ("name", "state", "stage", "status", "stage_index", "updated_at",
+                                        "started_at", "finished_at", "attempt") if key in item}
+            for item in job["stages"]
+        ]
     return result
 
 
+def export_eta(job):
+    # Rates from short stages do not predict later AI model runtimes.
+    # Once FFmpeg is exporting, its measured video position can estimate the rest.
+    if job["state"] != "running" or job["stage"] != "export":
+        return None
+    processed = job.get("processed_seconds") or 0
+    duration = job.get("metadata", {}).get("duration") or 0
+    if not 0 < processed < duration:
+        return None
+    stage = next((item for item in reversed(job.get("stages", []))
+                  if item.get("stage") == "export" and item.get("state") == "running"), {})
+    if not stage.get("started_at"):
+        return None
+    start = datetime.fromisoformat(stage["started_at"])
+    elapsed = (datetime.now(timezone.utc) - start).total_seconds()
+    return round(elapsed * (duration - processed) / processed) if elapsed >= 2 else None
+
+
+def positions(jobs):
+    queued = sorted((job for job in jobs if job["state"] == "queued"),
+                    key=lambda job: (job.get("queued_at") or job["created_at"], job["id"]))
+    return {job["id"]: index for index, job in enumerate(queued, 1)}
+
+
+def owner_jobs(user):
+    jobs = STORE.list(owner_id=user["id"])
+    queue = positions(jobs)
+    return {"jobs": [public_job(job, queue.get(job["id"])) for job in jobs]}
+
+
+def owner_job(job_id, user):
+    job = require_job(job_id, user, logs=True)
+    queue = positions(STORE.list(owner_id=user["id"], states=("queued",))) if job["state"] == "queued" else {}
+    return public_job(job, queue.get(job_id))
+
+
+def kick():
+    from .worker import kick_pending
+
+    kick_pending()
+
+
+@lru_cache(maxsize=1)
+def worker_snapshots(_interval):
+    from .worker import celery_app
+
+    workers = []
+    try:
+        replies = celery_app.control.broadcast("video_resources", reply=True, timeout=1.2)
+    except Exception as exc:
+        LOGGER.warning("Worker stats unavailable: %s", type(exc).__name__)
+        return workers
+    for reply in replies:
+        for name, stats in reply.items():
+            if not isinstance(stats, dict) or "error" in stats:
+                continue
+            workers.append({"name": name, "status": "online", "active": stats.get("active"),
+                            "concurrency": stats.get("concurrency"), "queues": stats.get("queues", []),
+                            "resources": stats.get("resources", stats)})
+    return workers
+
+
+def active_workers():
+    return worker_snapshots(int(time.monotonic()) // 5)
+
+
 @app.get("/api/health")
-def get_health():
-    return health()
+def get_health(_user: CurrentUser):
+    status = health()
+    # Public troubleshooting is limited to feature availability and server capacity.
+    status.pop("packages", None)
+    if "ollama" in status:
+        status["ollama"] = {key: value for key, value in status["ollama"].items()
+                            if key in {"available", "installed", "model"}}
+    workers = active_workers()
+    status["workers_online"] = len(workers)
+    for worker in workers:
+        if worker["queues"] and "video" not in worker["queues"]:
+            continue
+        resources = worker["resources"]
+        gpu = resources.get("gpu", {})
+        if gpu.get("available"):
+            status["gpu"] = {**gpu, "devices": [item["name"] for item in gpu.get("devices", [])]}
+        models = resources.get("models", {})
+        for key in ("separation", "diarization"):
+            status[key] = status[key] or bool(models.get(key, {}).get("installed"))
+    return status
 
 
 @app.get("/api/voices")
-def get_voices():
+def get_voices(_user: CurrentUser):
     from .ai import VietnameseTTS
 
-    return {"voices": VietnameseTTS().voices()}
+    return {"voices": VietnameseTTS().voices(check_runtime=False)}
 
 
-@app.post("/api/voices/preview")
-def preview_voice(body: VoicePreview):
-    from .ai import AIError, VietnameseTTS
+@app.post("/api/voices/preview", status_code=202)
+def preview_voice(body: VoicePreview, user: CurrentUser):
+    from .worker import request_voice_preview
 
-    preview_dir = Path(tempfile.mkdtemp(prefix="voice-", dir=DATA))
-    audio = preview_dir / "preview.wav"
+    preview_id = uuid4().hex
+    directory = WORK / "previews" / preview_id
+    directory.mkdir(parents=True, exist_ok=False)
+    (directory / "owner").write_text(str(user["id"]), encoding="ascii")
     try:
-        VietnameseTTS().synthesize(body.text, body.voice, audio, rate=body.rate, pitch=body.pitch)
-    except (AIError, ValueError, OSError) as exc:
-        shutil.rmtree(preview_dir, ignore_errors=True)
-        raise HTTPException(422, str(exc)) from exc
-    return FileResponse(audio, media_type="audio/wav", background=BackgroundTask(shutil.rmtree, preview_dir))
+        request_voice_preview(preview_id, body.text, body.voice, body.rate, body.pitch)
+    except Exception as exc:
+        LOGGER.warning("Could not dispatch preview: %s", type(exc).__name__)
+        (directory / "owner").unlink(missing_ok=True)
+        directory.rmdir()
+        raise HTTPException(503, "Hàng đợi nghe thử chưa sẵn sàng.") from exc
+    return {"id": preview_id, "status": "queued"}
+
+
+def preview_dir(preview_id, user):
+    uploads.validate_id(preview_id, "Không tìm thấy bản nghe thử.")
+    directory = WORK / "previews" / preview_id
+    try:
+        if (directory / "owner").read_text(encoding="ascii") == str(user["id"]):
+            return directory
+    except (FileNotFoundError, UnicodeError):
+        pass
+    raise HTTPException(404, "Không tìm thấy bản nghe thử.")
+
+
+@app.get("/api/voices/preview/{preview_id}")
+def preview_status(preview_id: str, user: CurrentUser):
+    directory = preview_dir(preview_id, user)
+    if (directory / "preview.wav").is_file():
+        return {"status": "ready", "url": f"/api/voices/preview/{preview_id}/audio"}
+    error_path = directory / "error.json"
+    if error_path.is_file():
+        error = json.loads(error_path.read_text(encoding="utf-8"))
+        return {"status": "failed", "error": safe_log(error.get("error"))}
+    return {"status": "queued"}
+
+
+@app.get("/api/voices/preview/{preview_id}/audio")
+def preview_audio(preview_id: str, user: CurrentUser):
+    path = preview_dir(preview_id, user) / "preview.wav"
+    if not path.is_file():
+        raise HTTPException(404, "Bản nghe thử chưa sẵn sàng.")
+    return FileResponse(path, media_type="audio/wav")
+
+
+@app.post("/api/uploads", status_code=201)
+def upload_start(body: UploadStart, user: CurrentUser):
+    return uploads.begin(STORE, user["id"], body.filename, body.size)
+
+
+@app.head("/api/uploads/{upload_id}")
+def upload_position(upload_id: str, user: CurrentUser):
+    row = uploads.get_upload(STORE, user["id"], upload_id)
+    return Response(headers={"Upload-Offset": str(row["offset"]), "Upload-Length": str(row["size"]),
+                             "Upload-Chunk-Size": str(uploads.CHUNK_BYTES)})
+
+
+@app.put("/api/uploads/{upload_id}")
+async def upload_part(upload_id: str, request: Request, user: CurrentUser):
+    return await uploads.receive_chunk(STORE, user["id"], upload_id, request)
+
+
+@app.post("/api/uploads/{upload_id}/complete")
+def upload_complete(upload_id: str, user: CurrentUser, background: BackgroundTasks):
+    job = uploads.complete(STORE, user["id"], upload_id)
+    if job is None:
+        raise HTTPException(404, "Không tìm thấy tác vụ.")
+    background.add_task(kick)
+    return public_job(job)
+
+
+@app.delete("/api/uploads/{upload_id}", status_code=204)
+def upload_cancel(upload_id: str, user: CurrentUser):
+    if not uploads.abandon(STORE, user["id"], upload_id):
+        raise HTTPException(404, "Không tìm thấy lượt tải có thể hủy.")
+    return Response(status_code=204)
 
 
 @app.get("/api/jobs")
-def list_jobs():
-    return {"jobs": [describe(job) for job in STORE.list()]}
+def list_jobs(user: CurrentUser):
+    return owner_jobs(user)
 
 
 @app.get("/api/jobs/{job_id}")
-def get_job(job_id: str):
-    return describe(require_job(job_id, logs=True))
+def get_job(job_id: str, user: CurrentUser):
+    return owner_job(job_id, user)
 
 
-@contextmanager
-def upload_target(filename):
-    if not shutil.which(FFPROBE):
-        raise HTTPException(503, "Không tìm thấy FFprobe. Chạy install.bat và kiểm tra PATH.")
-    original_name = (filename or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
-    suffix = Path(original_name).suffix.lower()
-    if suffix not in EXTENSIONS:
-        raise HTTPException(415, "Chỉ hỗ trợ video MP4, MKV, AVI, MOV hoặc WEBM.")
-    if any(ord(character) < 32 for character in original_name) or len(original_name) > 250:
-        raise HTTPException(422, "Tên video chứa ký tự không hợp lệ hoặc quá dài.")
-    job_id = uuid4().hex
-    folder = MEDIA_ROOT / job_id
-    folder.mkdir()
-    source = folder / ("source" + suffix)
+def json_event(event, value):
+    return f"event: {event}\ndata: {json.dumps(jsonable_encoder(value), ensure_ascii=False)}\n\n"
+
+
+def events(request, event, load):
+    token = request.cookies.get(SESSION_COOKIE)
+
+    async def stream():
+        last_value = ""
+        last_ping = last_auth = time.monotonic()
+        while not await request.is_disconnected():
+            now = time.monotonic()
+            if now - last_auth >= 10:
+                if not await run_in_threadpool(AUTH.authenticate, token):
+                    yield json_event("session-expired", {})
+                    return
+                last_auth = now
+            try:
+                value = await run_in_threadpool(load)
+            except HTTPException as exc:
+                if exc.status_code == 404:
+                    return
+                raise
+            frame = json_event(event, value)
+            if frame != last_value:
+                yield frame
+                last_value = frame
+                last_ping = now
+            elif now - last_ping >= 15:
+                yield ": keepalive\n\n"
+                last_ping = now
+            await asyncio.sleep(1)
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache, no-transform"})
+
+
+@app.get("/api/events")
+def job_list_events(request: Request, user: CurrentUser):
+    return events(request, "jobs", lambda: owner_jobs(user))
+
+
+@app.get("/api/jobs/{job_id}/events")
+def job_events(job_id: str, request: Request, user: CurrentUser):
+    require_job(job_id, user)
+    return events(request, "job", lambda: owner_job(job_id, user))
+
+def validate_tracks(job, options):
+    tracks = {item["index"] for item in job["metadata"].get("audio_tracks", [])}
+    if not tracks:
+        raise HTTPException(422, "Video không có đường âm thanh để nhận diện.")
+    for key in ("audio_stream", "dialogue_stream", "music_stream", "effects_stream"):
+        if options[key] is not None and options[key] not in tracks:
+            raise HTTPException(422, f"Chỉ số đường âm thanh không hợp lệ: {options[key]}.")
+
+
+def validate_processing(job):
+    # Model libraries and accelerators belong to workers. The API shares only
+    # storage and the queue, so it checks the source and disk budget here.
+    source = ORIGINALS / job["id"] / job["source_name"]
     try:
-        yield source, job_id, original_name
-    except BaseException:
-        shutil.rmtree(folder, ignore_errors=True)
-        raise
-
-
-def save_upload_chunk(output, chunk):
-    if shutil.disk_usage(DATA).free < 128 * 1024**2 + len(chunk):
-        raise HTTPException(507, "Ổ đĩa hết dung lượng để lưu video.")
-    try:
-        output.write(chunk)
-    except OSError as exc:
-        raise HTTPException(507, f"Không thể ghi video: {exc}") from exc
-
-
-def register_upload(source, job_id, original_name):
-    from .media import probe
-
-    try:
-        metadata = probe(source)
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise HTTPException(422, f"Không thể đọc video: {exc}") from exc
-    if not metadata.get("width") or not metadata.get("height") or metadata.get("duration", 0) <= 0:
-        raise HTTPException(422, "Tệp không có hình ảnh video hoặc thời lượng hợp lệ.")
-    return describe(STORE.create(job_id, original_name, source.name, metadata))
-
-
-@app.post("/api/jobs", status_code=201)
-def upload_video(file: Annotated[UploadFile, File()]):
-    with upload_target(file.filename) as (source, job_id, name):
-        with source.open("xb") as output:
-            while chunk := file.file.read(1024 * 1024):
-                save_upload_chunk(output, chunk)
-        return register_upload(source, job_id, name)
-
-
-@app.post("/api/upload", status_code=201)
-async def stream_video(request: Request, filename: str):
-    size_header = request.headers.get("content-length")
-    if size_header and size_header.isdigit() and int(size_header) + 128 * 1024**2 > shutil.disk_usage(DATA).free:
-        raise HTTPException(507, "Không đủ dung lượng đĩa để lưu video.")
-    with upload_target(filename) as (source, job_id, name):
-        with source.open("xb") as output:
-            async for chunk in request.stream():
-                if chunk:
-                    await run_in_threadpool(save_upload_chunk, output, chunk)
-        return await run_in_threadpool(register_upload, source, job_id, name)
-
-
-def queue(job, states, options, *, reset=True):
-    if not shutil.which(FFMPEG) or not shutil.which(FFPROBE):
-        raise HTTPException(503, "Thiếu FFmpeg hoặc FFprobe. Chạy install.bat và kiểm tra PATH.")
-    try:
-        check_storage(MEDIA_ROOT / job["id"] / job["source_name"], job["metadata"]["duration"])
+        check_storage(source, job["metadata"]["duration"])
     except RuntimeError as exc:
-        raise HTTPException(507, str(exc)) from exc
+        raise HTTPException(507, safe_log(str(exc))) from exc
+    except OSError as exc:
+        raise HTTPException(409, "Tệp nguồn không còn sẵn sàng trên máy chủ.") from exc
+
+
+def enqueue_locked(conn, job, stage, *, options=None, reset=False):
+    from .pipeline import STAGE_INDEX
+
     message = "Đã đưa vào hàng đợi."
-    progress = {"stage": "queued", "progress": 0, "processed_seconds": 0} if reset else {}
-    if not STORE.update(job["id"], states, state="queued", queued_at=timestamp(),
-                        options=options, message=message, error=None, control=None, log=message, **progress):
-        raise HTTPException(409, "Tác vụ vừa đổi trạng thái. Tải lại trang để xem trạng thái mới.")
-    WAKE.set()
-    return get_job(job["id"])
+    changes = {"message": message, "error": None, "control": None}
+    if options is not None:
+        changes["options"] = options
+    if reset:
+        changes["progress"] = 0
+        changes["processed_seconds"] = 0
+    if STORE.enqueue_locked(conn, job, (job["state"],), stage, STAGE_INDEX[stage],
+                            log=message, **changes) is None:
+        raise HTTPException(409, "Tác vụ vừa đổi trạng thái. Hãy tải lại.")
+
+
+def locked_job(row):
+    if not row:
+        raise HTTPException(404, "Không tìm thấy tác vụ.")
+    return row
 
 
 @app.post("/api/jobs/{job_id}/start")
-def start_job(job_id: str, body: StartOptions):
-    with MUTATION:
-        job = require_job(job_id)
+def start_job(job_id: str, body: StartOptions, user: CurrentUser, background: BackgroundTasks):
+    uploads.validate_id(job_id, "Không tìm thấy tác vụ.")
+    with STORE.lock_job(job_id, user["id"]) as (conn, row):
+        job = locked_job(row)
         if job["state"] != "draft":
-            raise HTTPException(409, "Chỉ có thể bắt đầu tác vụ mới.")
-        if not job["metadata"].get("audio_tracks"):
-            raise HTTPException(422, "Video không có đường âm thanh để nhận diện.")
-        packages = processing_packages()
-        required = (*CORE_PROCESSING, "pyannote.audio", "torch") if body.diarize else CORE_PROCESSING
-        missing = [package for package in required if packages[package] is None]
-        if missing:
-            raise HTTPException(503, f"Thiếu thư viện: {', '.join(missing)}. Kiểm tra install.bat.")
-        if body.device == "cuda" and not gpu_status()["available"]:
-            raise HTTPException(422, "Faster-Whisper không tìm thấy CUDA tương thích. Chọn Tự động hoặc CPU.")
+            raise HTTPException(409, "Chỉ có thể bắt đầu sau khi video đã được phân tích.")
         options = body.model_dump()
-        tracks = {item["index"] for item in job["metadata"]["audio_tracks"]}
-        for key in ("audio_stream", "dialogue_stream", "music_stream", "effects_stream"):
-            if options[key] is not None and options[key] not in tracks:
-                raise HTTPException(422, f"Chỉ số đường âm thanh không hợp lệ: {options[key]}.")
-        return queue(job, ("draft",), options)
+        validate_tracks(job, options)
+        validate_processing(job)
+        enqueue_locked(conn, job, "extract", options=options, reset=True)
+    background.add_task(kick)
+    return owner_job(job_id, user)
 
 
 @app.post("/api/jobs/{job_id}/render")
-def render_job(job_id: str, body: RenderOptions):
-    with MUTATION:
-        job = require_job(job_id)
+def render_job(job_id: str, body: RenderOptions, user: CurrentUser, background: BackgroundTasks):
+    uploads.validate_id(job_id, "Không tìm thấy tác vụ.")
+    with STORE.lock_job(job_id, user["id"]) as (conn, row):
+        job = locked_job(row)
         if job["state"] not in {"review", "completed"}:
             raise HTTPException(409, "Chỉ xuất video sau khi đã tạo bản dịch.")
-        if not (MEDIA_ROOT / job_id / "timeline.json").is_file():
+        if not (WORK / job_id / "timeline.json").is_file():
             raise HTTPException(409, "Không tìm thấy bản dịch đã lưu.")
         options = {**job["options"], **body.model_dump(exclude_unset=True), "render": True}
-        return queue(job, ("review", "completed"), options)
+        validate_processing(job)
+        enqueue_locked(conn, job, "synthesize", options=options)
+    background.add_task(kick)
+    return owner_job(job_id, user)
 
 
 @app.post("/api/jobs/{job_id}/{action}")
-def control_job(job_id: str, action: Literal["pause", "resume", "cancel", "retry"]):
-    with MUTATION:
-        job = require_job(job_id)
+def control_job(job_id: str, action: Literal["pause", "resume", "cancel", "retry"], user: CurrentUser,
+                background: BackgroundTasks):
+    uploads.validate_id(job_id, "Không tìm thấy tác vụ.")
+    requeued = False
+    changes = {}
+    with STORE.lock_job(job_id, user["id"]) as (conn, row):
+        job = locked_job(row)
         state = job["state"]
-        if action == "retry" and state == "cancelled" and not job["options"]:
-            changes = {"state": "draft"}
+        if action == "retry" and state == "cancelled" and not job["options"] and job["metadata"].get("width"):
+            changes = {"state": "draft", "error": None}
             message = "Đã khôi phục video để chỉnh thiết lập."
         elif (action == "resume" and state == "paused") or (action == "retry" and state in {"failed", "cancelled"}):
-            return queue(job, (state,), job["options"], reset=False)
+            enqueue_locked(conn, job, job["stage"] or "probe")
+            requeued = True
         elif action == "pause" and state == "queued":
             changes = {"state": "paused"}
             message = "Đã tạm dừng tác vụ trong hàng đợi."
@@ -409,29 +631,30 @@ def control_job(job_id: str, action: Literal["pause", "resume", "cancel", "retry
             changes = {"state": "cancelled"}
             message = "Đã hủy tác vụ."
         elif action in {"pause", "cancel"} and state == "running":
-            if job["control"] == "cancel":
-                return describe(job)
-            changes = {"control": action}
-            message = "Đang tạm dừng tác vụ…" if action == "pause" else "Đang hủy tác vụ…"
+            if job.get("control") != "cancel":
+                changes = {"control": action}
+                message = "Đang tạm dừng tác vụ…" if action == "pause" else "Đang hủy tác vụ…"
         else:
             raise HTTPException(409, "Lệnh không phù hợp với trạng thái hiện tại.")
-        if not STORE.update(job_id, (state,), log=message, message=message, **changes):
-            raise HTTPException(409, "Tác vụ vừa đổi trạng thái. Hãy thử lại.")
-        WAKE.set()
-        return get_job(job_id)
+        if changes:
+            STORE.update_locked(conn, job, (state,), log=message, message=message, **changes)
+    if requeued:
+        background.add_task(kick)
+    return owner_job(job_id, user)
 
 
-def read_timeline(job_id):
-    job = require_job(job_id)
-    path = MEDIA_ROOT / job["id"] / "timeline.json"
-    if not path.is_file():
-        raise HTTPException(404, "Chưa có bản dịch.")
-    return job, path, json.loads(path.read_text(encoding="utf-8"))
+def load_timeline(job_id):
+    path = WORK / job_id / "timeline.json"
+    try:
+        return path, json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Chưa có bản dịch.") from exc
 
 
 @app.get("/api/jobs/{job_id}/timeline")
-def get_timeline(job_id: str):
-    return read_timeline(job_id)[2]
+def get_timeline(job_id: str, user: CurrentUser):
+    require_job(job_id, user)
+    return load_timeline(job_id)[1]
 
 
 def validate_timeline(segments, duration):
@@ -442,7 +665,7 @@ def validate_timeline(segments, duration):
             raise HTTPException(422, "ID của từng câu phải hợp lệ và duy nhất.")
         ids.add(str(segment_id))
         start, end = segment.get("start"), segment.get("end")
-        if not all(type(value) in (float, int) and math.isfinite(value) for value in (start, end)):
+        if not all(type(value) in (float, int) for value in (start, end)):
             raise HTTPException(422, "Thời gian câu thoại phải là số hữu hạn.")
         if not 0 <= start < end <= duration + 0.001:
             raise HTTPException(422, "Thời gian câu thoại phải nằm trong thời lượng của video.")
@@ -459,68 +682,79 @@ def validate_timeline(segments, duration):
                 raise HTTPException(422, f"Giá trị {key} nằm ngoài khoảng hỗ trợ.")
 
 
+def validate_speakers(speakers):
+    ids = set()
+    for speaker in speakers:
+        identifier = speaker.get("id")
+        if not isinstance(identifier, str) or not 1 <= len(identifier) <= 120 or identifier in ids:
+            raise HTTPException(422, "ID nhân vật phải là chuỗi duy nhất.")
+        ids.add(identifier)
+        for key in ("name", "voice", "gender"):
+            value = speaker.get(key)
+            if value is not None and (not isinstance(value, str) or len(value) > 120):
+                raise HTTPException(422, f"Giá trị {key} của nhân vật không hợp lệ.")
+        for key, low, high in (("speed", 0.5, 2), ("pitch", -12, 12)):
+            value = speaker.get(key)
+            if value is not None and (type(value) not in (float, int) or not low <= value <= high):
+                raise HTTPException(422, f"Giá trị {key} của nhân vật nằm ngoài khoảng hỗ trợ.")
+
+
 @app.put("/api/jobs/{job_id}/timeline")
-def update_timeline(job_id: str, body: TimelineEdit):
-    with MUTATION:
-        job, path, timeline = read_timeline(job_id)
+def update_timeline(job_id: str, body: TimelineEdit, user: CurrentUser):
+    uploads.validate_id(job_id, "Không tìm thấy tác vụ.")
+    with STORE.lock_job(job_id, user["id"]) as (conn, row):
+        job = locked_job(row)
         if job["state"] not in {"review", "completed"}:
-            raise HTTPException(409, "Chỉ chỉnh sửa bản dịch khi tác vụ đang chờ duyệt hoặc đã hoàn tất.")
+            raise HTTPException(409, "Chỉ chỉnh bản dịch khi tác vụ đang chờ duyệt hoặc đã hoàn tất.")
+        path, timeline = load_timeline(job_id)
         validate_timeline(body.segments, job["metadata"]["duration"])
         timeline["segments"] = sorted(body.segments, key=lambda segment: segment["start"])
         if body.speakers is not None:
-            ids = set()
-            for speaker in body.speakers:
-                identifier = speaker.get("id")
-                if not isinstance(identifier, str) or not 1 <= len(identifier) <= 120 or identifier in ids:
-                    raise HTTPException(422, "ID nhân vật phải là chuỗi duy nhất.")
-                ids.add(identifier)
-                for key in ("name", "voice", "gender"):
-                    value = speaker.get(key)
-                    if value is not None and (not isinstance(value, str) or len(value) > 120):
-                        raise HTTPException(422, f"Giá trị {key} của nhân vật không hợp lệ.")
-                for key, low, high in (("speed", 0.5, 2), ("pitch", -12, 12)):
-                    value = speaker.get(key)
-                    if value is not None and (type(value) not in (float, int) or not low <= value <= high):
-                        raise HTTPException(422, f"Giá trị {key} của nhân vật nằm ngoài khoảng hỗ trợ.")
+            validate_speakers(body.speakers)
             timeline["speakers"] = body.speakers
         try:
             payload = json.dumps(timeline, ensure_ascii=False, allow_nan=False)
         except ValueError as exc:
             raise HTTPException(422, "Timeline chứa giá trị không hợp lệ.") from exc
         temporary = path.with_suffix(".editing")
-        temporary.write_text(payload, encoding="utf-8")
-        temporary.replace(path)
+        try:
+            temporary.write_text(payload, encoding="utf-8")
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
         message = "Đã lưu thay đổi trên timeline."
-        STORE.update(job_id, ("review", "completed"), state="review", message=message, log=message)
+        STORE.update_locked(conn, job, (job["state"],), state="review", message=message, log=message)
         return timeline
 
 
-@app.get("/api/jobs/{job_id}/files/{key}")
-def get_file(job_id: str, key: str, download: bool = False):
-    job = require_job(job_id)
+@app.api_route("/api/jobs/{job_id}/files/{key}", methods=["GET", "HEAD"])
+def get_file(job_id: str, key: str, user: CurrentUser, download: bool = False):
+    job = require_job(job_id, user)
     path = file_paths(job).get(key)
     if path is None:
         raise HTTPException(404, "Tệp chưa sẵn sàng.")
     filename = job["name"] if key == "source" else path.name
     mime = {"srt": "application/x-subrip", "vtt": "text/vtt", "ass": "text/plain"}.get(key)
     return FileResponse(path, filename=filename, content_disposition_type="attachment" if download else "inline",
-                        media_type=mime or mimetypes.guess_type(path)[0] or "application/octet-stream",
-                        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+                        media_type=mime or mimetypes.guess_type(path)[0] or "application/octet-stream")
 
 
-if (DIST / "assets").is_dir():
-    app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
-
-
-@app.get("/favicon.svg", include_in_schema=False)
-def favicon():
-    if not (DIST / "favicon.svg").is_file():
-        raise HTTPException(404)
-    return FileResponse(DIST / "favicon.svg")
-
-
-@app.get("/", include_in_schema=False)
-def web():
-    if not (DIST / "index.html").is_file():
-        raise HTTPException(503, "Giao diện chưa được build. Chạy npm ci và npm run build trong frontend.")
-    return FileResponse(DIST / "index.html")
+@app.get("/api/admin/resources")
+def admin_resources(_admin: Admin):
+    result = resource_status()
+    jobs = STORE.list(states=("queued", "running"))
+    queue = positions(jobs)
+    workers = active_workers()
+    for worker in workers:
+        if worker["queues"] and "video" not in worker["queues"]:
+            continue
+        worker_resources = worker["resources"]
+        if worker_resources.get("gpu", {}).get("device_count", 0) > result["gpu"].get("device_count", 0):
+            result["gpu"] = worker_resources["gpu"]
+        for name, model in worker_resources.get("models", {}).items():
+            if name not in result["models"] or model.get("installed"):
+                result["models"][name] = model
+    result["workers"] = workers
+    result["running"] = [public_job(job) for job in jobs if job["state"] == "running"]
+    result["queued"] = [public_job(job, queue.get(job["id"])) for job in jobs if job["state"] == "queued"]
+    return result

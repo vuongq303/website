@@ -17,6 +17,8 @@ import unicodedata
 from pathlib import Path
 from typing import Callable, Iterable
 
+from .system import FFMPEG, FFPROBE, ROOT, bandit_assets
+
 Check = Callable[[], None]
 Progress = Callable[[float], None]
 
@@ -24,7 +26,6 @@ RATE = 48000
 CHANNELS = 2
 STEMS = ("dialogue", "music", "effects")
 _FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,wav,mp3"
-_ROOT = Path(__file__).resolve().parents[1]
 _CREATE_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -119,19 +120,17 @@ def _ffmpeg(
     progress: Progress | None = None,
     cwd: Path | None = None,
 ) -> None:
-    ffmpeg = os.getenv("FFMPEG_PATH", "ffmpeg")
     _run(
-        [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "warning", "-y",
+        [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "warning", "-y",
          "-progress", "pipe:1", "-nostats", *args],
         check, progress, cwd,
     )
 
 
 def _probe(path: Path) -> dict:
-    ffprobe = os.getenv("FFPROBE_PATH", "ffprobe")
     try:
         result = subprocess.run(
-            [ffprobe, "-v", "error", "-show_streams", "-show_format",
+            [FFPROBE, "-v", "error", "-show_streams", "-show_format",
              "-of", "json", *_ffmpeg_input(path)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=60, creationflags=_CREATE_FLAGS,
@@ -281,7 +280,7 @@ def _silent_track(dst: Path, length: float, check: Check | None, progress: Progr
         working.unlink(missing_ok=True)
 
 
-def _selected_track(tracks: list[dict], requested: int | None) -> dict:
+def select_audio_track(tracks: list[dict], requested: int | None) -> dict:
     if not tracks:
         raise MediaError("Video không có đường âm thanh.")
     if requested is not None:
@@ -323,12 +322,7 @@ def _named_stems(tracks: list[dict], selected: dict, overrides: dict | None) -> 
 
 
 def _bandit_assets() -> tuple[Path, Path]:
-    source = Path(os.environ.get(
-        "VIDEO_TRANSLATOR_BANDIT_SOURCE", _ROOT / "models/bandit-v2/source",
-    )).expanduser().resolve()
-    model = Path(os.environ.get(
-        "VIDEO_TRANSLATOR_BANDIT_CHECKPOINT", _ROOT / "models/bandit-v2/model.ckpt",
-    )).expanduser().resolve()
+    source, model = bandit_assets()
     if not (source / "configs/models/bandit-mus64.yaml").is_file() or not model.is_file():
         raise MediaError(
             "Thiếu mã nguồn hoặc trọng số BandIt v2. Chạy download_models.bat và xem hướng dẫn "
@@ -349,18 +343,39 @@ def _separation_cache(job_dir: Path, video: Path, stream: int, source: Path, mod
     return path
 
 
+def _duplicate_audio(source: Path, destination: Path, check: Check | None) -> None:
+    working = _working(destination)
+    try:
+        try:
+            os.link(source, working)
+        except OSError:
+            with source.open("rb") as input_file, working.open("wb") as output_file:
+                while chunk := input_file.read(1024 * 1024):
+                    if check:
+                        check()
+                    output_file.write(chunk)
+        if check:
+            check()
+        working.replace(destination)
+    finally:
+        working.unlink(missing_ok=True)
+
+
 def separate(
     video, job_dir, info, stream=None, device="cpu", mode="auto", check=None,
-    progress=None, stem_streams=None,
+    progress=None, stem_streams=None, prepared_mix=None,
 ) -> dict[str, Path]:
     job_dir = Path(job_dir).resolve()
     job_dir.mkdir(parents=True, exist_ok=True)
     outputs = {stem: job_dir / f"{stem}.wav" for stem in STEMS}
     tracks = info["audio_tracks"]
-    selected = _selected_track(tracks, stream)
+    selected = select_audio_track(tracks, stream)
     length = info["duration"]
     if mode == "none":
-        extract_audio(video, outputs["dialogue"], selected["index"], check, None, length)
+        if prepared_mix is not None:
+            _duplicate_audio(Path(prepared_mix), outputs["dialogue"], check)
+        else:
+            extract_audio(video, outputs["dialogue"], selected["index"], check, None, length)
         _silent_track(outputs["music"], length, check)
         _silent_track(outputs["effects"], length, check, progress)
         return outputs
@@ -381,14 +396,14 @@ def separate(
         )
     source, model = _bandit_assets()
     cache = _separation_cache(job_dir, Path(video), selected["index"], source, model)
-    mixed = cache / "source_audio.wav"
+    mixed = Path(prepared_mix).resolve() if prepared_mix is not None else cache / "source_audio.wav"
     if not mixed.is_file():
         extract_audio(video, mixed, selected["index"], check, total_duration=length)
     try:
         _run(
-            [sys.executable, str(Path(__file__).resolve()), "--bandit", str(source), str(model),
-             str(mixed), str(job_dir), str(device)],
-            check, progress,
+            [sys.executable, "-m", "backend.media", "--bandit", str(source), str(model),
+             str(mixed), str(job_dir), str(cache), str(device)],
+            check, progress, ROOT,
         )
     finally:
         for path in outputs.values():
@@ -413,7 +428,9 @@ def _load_bandit(source: Path, checkpoint: Path, device: str):
     return model.eval().to(device)
 
 
-def _bandit_inference(source: Path, checkpoint: Path, mixture: Path, job_dir: Path, device: str) -> None:
+def _bandit_inference(
+    source: Path, checkpoint: Path, mixture: Path, job_dir: Path, cache: Path, device: str,
+) -> None:
     import torch
 
     actual_device = "cuda" if device != "cpu" and torch.cuda.is_available() else "cpu"
@@ -423,7 +440,7 @@ def _bandit_inference(source: Path, checkpoint: Path, mixture: Path, job_dir: Pa
     try:
         for inference_device in (("cuda", "cpu") if actual_device == "cuda" else ("cpu",)):
             try:
-                _write_bandit_stems(source, checkpoint, mixture, outputs, inference_device)
+                _write_bandit_stems(source, checkpoint, mixture, outputs, cache, inference_device)
                 break
             except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
                 if inference_device != "cuda" or not (
@@ -442,7 +459,7 @@ def _bandit_inference(source: Path, checkpoint: Path, mixture: Path, job_dir: Pa
             path.unlink(missing_ok=True)
 
 
-def _write_bandit_stems(source, checkpoint, mixture, outputs, device) -> None:
+def _write_bandit_stems(source, checkpoint, mixture, outputs, cache, device) -> None:
     import contextlib
 
     import numpy as np
@@ -467,7 +484,7 @@ def _write_bandit_stems(source, checkpoint, mixture, outputs, device) -> None:
         for offset in range(0, len(audio), hop):
             actual_frames = min(window, len(audio) - offset)
             last = offset + actual_frames >= len(audio)
-            cached = mixture.parent / f"chunk-{offset // hop:08d}.npy"
+            cached = cache / f"chunk-{offset // hop:08d}.npy"
             if cached.is_file():
                 prediction = np.load(cached, allow_pickle=False)
                 if prediction.shape != (len(STEMS), actual_frames, CHANNELS):
@@ -690,7 +707,7 @@ def export_video(
     metadata = ["-metadata:s:a:0", "language=vie", "-metadata:s:a:0", "title=Tiếng Việt"]
     metadata += ["-disposition:a:0", "default"]
     if keep_original:
-        track = _selected_track(info["audio_tracks"], original_stream)
+        track = select_audio_track(info["audio_tracks"], original_stream)
         mapping += ["-map", f"0:{track['index']}"]
         metadata += [
             "-metadata:s:a:1", f"language={track['language']}",
@@ -752,5 +769,5 @@ def export_video(
         working.unlink(missing_ok=True)
 
 
-if __name__ == "__main__" and len(sys.argv) == 7 and sys.argv[1] == "--bandit":
-    _bandit_inference(*(Path(argument) for argument in sys.argv[2:6]), sys.argv[6])
+if __name__ == "__main__" and len(sys.argv) == 8 and sys.argv[1] == "--bandit":
+    _bandit_inference(*(Path(argument) for argument in sys.argv[2:7]), sys.argv[7])

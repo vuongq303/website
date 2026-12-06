@@ -1,8 +1,5 @@
-# Windows x64 and Linux, Python 3.11 or 3.12.
-fastapi==0.165.2
-pydantic==2.14.4
-uvicorn==0.55.0
-python-multipart==0.0.34
+# Worker dependencies for Python 3.11 on Linux x86-64.
+-r requirements-core.txt
 faster-whisper==1.2.1
 ctranslate2==4.9.2
 piper-tts==1.9.0

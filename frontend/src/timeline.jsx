@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Captions, ChevronLeft, ChevronRight, CircleAlert, LoaderCircle, Play, Plus, Save, Search, Users } from 'lucide-react';
 import { api } from './api.js';
 
@@ -59,6 +59,7 @@ export function Timeline({ job, voices, seek, busy, saveRef }) {
   const [opened, setOpened] = useState(null);
   const [preview, setPreview] = useState(null);
   const [previewing, setPreviewing] = useState(null);
+  const previewRequest = useRef(null);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -73,7 +74,7 @@ export function Timeline({ job, voices, seek, busy, saveRef }) {
     return () => abort.abort();
   }, [job.id]);
 
-  useEffect(() => () => { if (preview) URL.revokeObjectURL(preview.url); }, [preview]);
+  useEffect(() => () => previewRequest.current?.abort(), []);
 
   const save = useCallback(async () => {
     if (!dirty) return;
@@ -154,6 +155,8 @@ export function Timeline({ job, voices, seek, busy, saveRef }) {
 
   async function audition(segment) {
     if (!segment.translation?.trim()) return;
+    const controller = new AbortController();
+    previewRequest.current = controller;
     setPreviewing(segment.id);
     setError('');
     try {
@@ -164,11 +167,12 @@ export function Timeline({ job, voices, seek, busy, saveRef }) {
       if (!voice) throw new Error('Cần cài giọng tiếng Việt để nghe thử.');
       const result = await api.voicePreview({
         voice, text: segment.translation, rate: segment.rate, pitch: segment.pitch,
-      });
-      setPreview({ id: segment.id, url: URL.createObjectURL(result) });
+      }, controller.signal);
+      setPreview({ id: segment.id, url: result });
     } catch (failure) {
-      setError(failure.message);
+      if (failure.name !== 'AbortError') setError(failure.message);
     } finally {
+      previewRequest.current = null;
       setPreviewing(null);
     }
   }

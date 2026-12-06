@@ -190,6 +190,7 @@ progress::-moz-progress-bar { border-radius: 8px; background: #a484f7; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .mixer-rows { display: grid; }
+.mixer-audio { display: block; width: min(100%, 430px); height: 37px; margin-top: 10px; }
 .mixer-row { border-top: 1px solid #2c2938; display: grid; grid-template-columns: 34px minmax(115px, .6fr) 32px minmax(110px, 1fr) 39px 32px 32px; align-items: center; gap: 8px; min-height: 51px; }
 .track-name { display: grid; color: #e8e1f1; font-size: 12px; }
 .track-name small { color: var(--muted); margin-top: 3px; }
@@ -303,4 +304,52 @@ input[type=range]:disabled { opacity: .4; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; }
+}
+
+.topbar-account { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.account-email { max-width: min(17vw, 240px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-strong); font-size: 12px; }
+.logout-wrap { position: relative; }
+.logout-error { position: absolute; z-index: 4; right: 0; width: 210px; padding: 8px; background: #3a232e; border: 1px solid #5d3a4a; border-radius: 7px; }
+.jobs-list li > a { display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px 2px; color: var(--muted); }
+.jobs-list li > a:hover { color: #dbcaff; background: #22202d; }
+.feed-note { color: var(--muted-strong); padding: 6px 0; margin-top: 8px; font-size: 12px; line-height: 1.5; }
+.progress-timing { justify-content: flex-start; flex-wrap: wrap; gap: 5px 12px; }
+
+.auth-page { min-height: 100vh; display: grid; place-items: center; padding: 15px; background: radial-gradient(ellipse at 50% 10%, #35264d 0%, transparent 70%), #111019; }
+.auth-panel { width: min(100%, 392px); border: 1px solid #3a3049; background: #1a1724; border-radius: 15px; box-shadow: 0 12px 40px #08050e75; padding: 27px; }
+.auth-panel .brand { padding: 0; margin: 0; }
+.auth-panel .brand > span:nth-child(2) { position: static; width: auto; height: auto; margin: 0; overflow: visible; clip: auto; }
+.auth-panel h1 { font-size: 28px; letter-spacing: -.6px; margin-top: 23px; }
+.auth-panel > p { color: var(--muted-strong); line-height: 1.6; margin-top: 7px; }
+.auth-panel > .button { margin-top: 14px; }
+.auth-form { display: grid; gap: 12px; margin-top: 18px; }
+.auth-form label { display: grid; gap: 5px; color: #e1d9ef; font-size: 12px; }
+.auth-form input { width: 100%; min-height: 40px; padding: 8px; border: 1px solid #4a3d5b; border-radius: 7px; color: #f1ebf8; background: #211c2d; }
+.auth-form .button { width: 100%; margin-top: 2px; }
+.auth-hint { color: var(--muted); font-size: 11.5px; }
+.auth-panel .auth-switch { margin-top: 16px; font-size: 12px; }
+.auth-switch a { color: #d5bfff; font-weight: 650; }
+.auth-switch a:hover { text-decoration: underline; }
+
+.metric-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.metric .card-heading { margin-bottom: 10px; }
+.metric-value { display: block; font-variant-numeric: tabular-nums; font-size: 25px; margin-bottom: 8px; }
+.metric small { display: block; color: var(--muted); margin-top: 7px; font-size: 11px; }
+.admin-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+.span-grid { grid-column: 1 / -1; }
+.gpu-list li { justify-content: space-between; }
+.gpu-list li div { flex: 1; min-width: 0; }
+.gpu-list li strong, .gpu-list li small { display: block; overflow-wrap: anywhere; }
+.gpu-list li small { margin-top: 4px; }
+.admin-jobs li { gap: 8px; }
+.admin-jobs strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.admin-jobs li > span { overflow-wrap: anywhere; text-align: right; }
+
+@media (max-width: 760px) {
+  .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 650px) {
+  .account-email { display: none; }
+  .topbar-account { gap: 2px; }
+  .admin-grid { grid-template-columns: minmax(0, 1fr); }
 }

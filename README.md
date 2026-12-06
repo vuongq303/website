@@ -1,70 +1,133 @@
 # AI Video Translator
 
-Ứng dụng React và FastAPI để dịch video sang tiếng Việt, chỉnh lời thoại và lồng tiếng trên máy cá nhân. Hàng đợi và trạng thái công việc nằm trong SQLite. FFmpeg giữ nguyên tệp nguồn và ưu tiên sao chép luồng hình ảnh khi xuất.
+VietDub Studio dịch video sang tiếng Việt và tạo bản lồng tiếng trên máy chủ. Trình duyệt dùng để tải video, nghe, chỉnh timeline và theo dõi tác vụ. Bạn có thể đóng trình duyệt trong lúc worker xử lý.
 
-## Cài đặt trên Windows 10/11 x64
+## Kiến trúc
 
-Cần Windows 10 phiên bản 22H2 hoặc Windows 11, PowerShell 5.1, Python 3.11 x64, Node.js LTS từ 22.12, FFmpeg có FFprobe, Ollama và eSpeak NG. Khuyến nghị RAM 16 GB, khoảng 15 GB trống cho phần mềm và các mô hình, cộng thêm dung lượng cho video và các tệp âm thanh trung gian. Trên máy RAM thấp có thể chọn mô hình nhỏ hơn.
+| Thành phần | Vai trò |
+| --- | --- |
+| Nginx | Cổng HTTP hoặc HTTPS. Chuyển trang đến Next.js và `/api/` đến FastAPI, chuyển tiếp SSE và yêu cầu Range. |
+| Next.js App Router | Kết xuất trang động trên máy chủ. Các thao tác tương tác chạy trong Client Components. |
+| FastAPI | Tài khoản, quyền sở hữu dự án, upload tiếp tục được, trạng thái và truy cập tệp. |
+| MySQL 8.4 | Lưu người dùng, phiên đăng nhập, dự án và checkpoint tác vụ. |
+| Redis và Celery | Hàng đợi và worker xử lý video. Một worker bảo trì và Celery Beat chạy dọn tệp tạm và khôi phục công việc. |
+| Ollama và worker AI | Phân tích, tách nguồn, nhận dạng, dịch, tổng hợp giọng và xuất video trên máy chủ. |
 
-Mở CMD hoặc PowerShell trong thư mục dự án rồi chạy các lệnh bên dưới. `install.bat` dùng WinGet để cài công cụ còn thiếu, tạo `.venv`, cài gói Python và build frontend. Cần mạng khi cài đặt và tải mô hình. [App Installer và WinGet](https://learn.microsoft.com/windows/package-manager/winget/)
+## Cài đặt trên Windows 10/11
 
-```powershell
-.\install.bat
-.\download_models.bat
-.\start.bat
+Máy chủ cần Docker Desktop dùng backend WSL2 và Linux containers. Trình duyệt truy cập từ Windows hoặc thiết bị khác không cần Python, Node.js, FFmpeg hay CUDA. Khuyến nghị RAM 16 GB trở lên và 30 GB trống cho container và mô hình, cộng dung lượng cho video gốc, các WAV trung gian và video kết quả. Bản dựng CPU là mặc định. [Docker Desktop trên Windows](https://docs.docker.com/desktop/setup/install/windows-install/)
+
+1. Mở Docker Desktop. Trong terminal, mở thư mục chứa `docker-compose.yml`.
+2. Với video có sẵn đường thoại, nhạc và hiệu ứng, chạy `install.bat -SkipBandit`. Với âm thanh đã trộn, đọc điều khoản trọng số BandIt, sao chép checkpoint chính thức tương thích vào `models/bandit-v2/model.ckpt`, rồi chạy `install.bat`. Xem hướng dẫn nếu cần thêm giọng Piper hoặc phân biệt người nói. [Hướng dẫn mô hình](docs/models.md)
+3. Nhập email và mật khẩu quản trị khi trình cài yêu cầu. Trình cài tạo mật khẩu MySQL riêng và lưu cấu hình trong `.env`. Bảo vệ tệp này như thông tin đăng nhập.
+4. Chạy `start.bat`. Trình duyệt mặc định mở tại `http://127.0.0.1:8765`. Đăng nhập bằng tài khoản quản trị vừa tạo hoặc đăng ký tài khoản User.
+
+| Lệnh | Công dụng |
+| --- | --- |
+| `install.bat` | Tạo `.env` nếu thiếu, build image và chuẩn bị mô hình. `-SkipModels` chỉ build image. |
+| `download_models.bat` | Tải Qwen, Faster-Whisper và mô hình đã bật trong `.env`. `-SkipBandit` bỏ qua việc chuẩn bị checkpoint BandIt. |
+| `start.bat` | Khởi động các container, đợi dịch vụ sẵn sàng rồi mở trình duyệt. Có thể thêm `-NoBrowser`. |
+| `stop.bat` | Dừng container và giữ dữ liệu lưu trữ. |
+| `update.bat` | Tải bản mới của các image nền, build lại mã hiện có và khởi động lại. |
+| `backup.bat` | Dừng tạm các dịch vụ ghi dữ liệu, sao lưu MySQL và tệp media, rồi khởi động lại các dịch vụ trước đó. |
+
+Dùng cùng các tùy chọn `-Gpu` hoặc `-Https` khi cài, chạy, cập nhật và sao lưu. Nếu đổi tuỳ chọn phần cứng, hãy build lại worker cho cấu hình mới. `-SkipBandit` chỉ ảnh hưởng đến cài hoặc tải mô hình.
+
+## Cài đặt trên Linux Server
+
+Cài Docker Engine và Compose v2.24.4 trở lên, sao chép `.env.example` và tạo hai mật khẩu MySQL riêng dạng hex. Đặt `ADMIN_EMAIL` và `ADMIN_PASSWORD` khi triển khai lần đầu. Dùng cú pháp giá trị có dấu nháy của Compose nếu mật khẩu quản trị có ký tự đặc biệt. Hạn chế quyền đọc `.env`. [Docker Engine](https://docs.docker.com/engine/install/) · [Cú pháp `.env`](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/)
+
+```sh
+cp .env.example .env
+chmod 600 .env
+openssl rand -hex 32
+openssl rand -hex 32
 ```
 
-`start.bat` mở trình duyệt khi API đã phản hồi. Địa chỉ mặc định là `http://127.0.0.1:8765`. Giữ cửa sổ terminal mở để hàng đợi tiếp tục chạy. Nhấn `Ctrl+C` để dừng máy chủ. Có thể bỏ bước mở trình duyệt với `start.bat -NoBrowser`.
+Điền kết quả tương ứng vào `MYSQL_ROOT_PASSWORD` và `MYSQL_PASSWORD`, rồi chạy lệnh dưới đây. API và worker dùng tài khoản `vietdub` của cơ sở dữ liệu `vietdub`. Với âm thanh đã trộn, đặt checkpoint đã kiểm tra vào `models/bandit-v2/model.ckpt`. Nếu clip có ba đường âm thanh riêng, thêm `--skip-bandit` sau tên dịch vụ `models`.
 
-Nếu WinGet chưa có, cài App Installer hoặc dùng bộ cài chính thức, thêm các công cụ vào `PATH` rồi mở terminal mới. [Python](https://www.python.org/downloads/windows/) · [Node.js](https://nodejs.org/en/download) · [FFmpeg](https://ffmpeg.org/download.html#build-windows) · [Ollama](https://ollama.com/download/windows) · [eSpeak NG](https://github.com/espeak-ng/espeak-ng/releases) · [Git](https://git-scm.com/install/windows)
+```sh
+mkdir -p models
+docker compose config --quiet
+docker compose build
+docker compose up -d --wait ollama
+docker compose exec ollama ollama pull qwen2.5:7b
+docker compose --profile tools run --build --rm --no-deps models
+docker compose up -d --wait
+```
 
-### Chuẩn bị mô hình
+Khi đổi `OLLAMA_MODEL`, dùng đúng tên mô hình đã chọn trong lệnh `ollama pull`. Lần tải đầu cần mạng đến registry mô hình và nguồn BandIt. Sau đó worker dùng các tệp trọng số và Ollama nội bộ. Các volume MySQL, Redis, media, mô hình và Ollama tồn tại qua lần khởi động lại.
 
-`download_models.bat` tải Faster-Whisper `small` và Qwen `qwen2.5:7b`. Qwen 7B cần khoảng 4,7 GB cho trọng số mặc định của Ollama. eSpeak NG tổng hợp trực tiếp với các biến thể vùng miền được cài sẵn. Có thể thêm giọng neural Piper sau khi kiểm tra điều khoản giọng VIVOS bằng `download_models.bat -Piper`. [Cấu hình mô hình và giọng](docs/models.md)
+## GPU NVIDIA
 
-Với video có sẵn các đường thoại, nhạc và hiệu ứng, bạn có thể chọn các đường đó trong giao diện. Nếu chỉ dùng quy trình này, chạy `install.bat -SkipBandit` và `download_models.bat -SkipBandit` để bỏ qua phụ thuộc và trọng số tách nguồn.
+Trên máy chủ Linux, cài trình điều khiển NVIDIA và NVIDIA Container Toolkit. Trên Windows, bật WSL2 và dùng driver hỗ trợ GPU trong WSL. Dùng `install.bat -Gpu` hoặc thêm `-f docker-compose.gpu.yml` sau `-f docker-compose.yml` vào các lệnh Compose. Bản này cài PyTorch và TorchAudio 2.8.0 với CUDA 12.6. Worker dùng CTranslate2 4.9.2, cuBLAS CUDA 12 và cuDNN 9. Image kiểm tra phiên bản và khả năng import khi build. [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) · [GPU trên Docker Desktop](https://docs.docker.com/desktop/features/gpu/) · [PyTorch 2.8](https://pytorch.org/get-started/previous-versions/)
 
-Với video chỉ có một bản âm thanh đã trộn, chuẩn bị checkpoint BandIt-v2. Script lấy mã nguồn ở revision `d5563d9031e95fdaa3e5a73d5020b9a0df61adb6`. Mã nguồn được công bố theo Apache 2.0. Cần xem điều khoản của trọng số trong hồ sơ phát hành riêng. [Mã nguồn BandIt-v2](https://github.com/kwatcharasupat/bandit-v2/tree/d5563d9031e95fdaa3e5a73d5020b9a0df61adb6) · [Hồ sơ trọng số](https://zenodo.org/records/12701995)
+```sh
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build --wait
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml exec worker python -c "import torch, ctranslate2; print(torch.__version__, torch.cuda.is_available(), ctranslate2.get_cuda_device_count())"
+```
 
-1. Trong hồ sơ chính thức, chọn checkpoint DnR v3, kiến trúc musical-64, ba đầu ra dialogue, music và effects tương thích với `configs/models/bandit-mus64.yaml`.
-2. Nếu checkpoint là tệp `.ckpt` độc lập, chạy `download_models.bat -BanditFile <tên-tệp-chính-xác.ckpt>`. Script kiểm tra kích thước và checksum theo hồ sơ trước khi lưu.
-3. Nếu checkpoint nằm trong tệp nén, tải gói tương ứng, kiểm tra checksum công bố của gói, rồi đặt checkpoint đã giải nén tại `models/bandit-v2/model.ckpt`. Có thể dùng `VIDEO_TRANSLATOR_BANDIT_CHECKPOINT` để trỏ đến tệp tin cậy ở vị trí khác. Chạy lại `download_models.bat`.
+Chế độ tự động có thể chuyển sang CPU ở những bước tương thích khi CUDA không khả dụng. Giữ `CELERY_WORKER_CONCURRENCY=1` và `CELERY_STAGE_SLOTS=1` ban đầu. Chỉ tăng sau khi đo RAM và VRAM với các video đại diện cho công việc.
 
-Nếu chưa có checkpoint tương thích, chế độ tách nguồn từ âm thanh trộn sẽ báo thiếu mô hình. Với clip không cần tách tiếng nền, chọn **Chỉ dùng đường âm thanh thoại**. Chế độ này đưa toàn bộ đường âm thanh nguồn vào kênh lời thoại gốc và để trống hai kênh nhạc, hiệu ứng.
+## Localhost, LAN và HTTPS
 
-### CPU, NVIDIA và phân biệt người nói
+- **Localhost** dùng cấu hình mặc định. Chỉ Nginx có cổng được công bố. API, Redis, MySQL, Ollama và worker giao tiếp trong các mạng Compose.
+- **LAN** đặt `HTTP_BIND` thành IP LAN cụ thể của máy chủ hoặc `0.0.0.0`. Thêm origin đầy đủ gồm giao thức, IP hoặc tên miền và cổng vào `PUBLIC_ORIGINS`, cách nhau bằng dấu phẩy. Mở cổng Nginx trong firewall cho mạng nội bộ nếu cần.
+- **Internet** trỏ DNS về máy chủ. Đặt `PUBLIC_ORIGINS` thành URL HTTPS đúng và chuẩn bị `certs/fullchain.pem` cùng `certs/privkey.pem`. Dùng `start.bat -Https` hoặc thêm `-f docker-compose.https.yml` vào lệnh Compose. Override xuất cổng HTTPS, bật cookie `Secure` và đọc thư mục chứng thư dưới dạng chỉ đọc. Nếu dùng proxy TLS bên ngoài, cấu hình proxy đó truy cập Nginx qua địa chỉ nội bộ, khai báo origin HTTPS và đặt `SESSION_SECURE=true`. [Nginx HTTPS](https://nginx.org/en/docs/http/configuring_https_servers.html)
 
-- `install.bat` cài PyTorch CPU cho BandIt. Dùng `install.bat -Cuda` để cài bộ PyTorch CUDA 12.6 tương ứng. Cần trình điều khiển NVIDIA tương thích. Faster-Whisper còn cần CUDA 12, cuBLAS và cuDNN 9 trong `PATH` để chạy GPU. Ứng dụng phát hiện thiết bị tương thích khi chọn **Tự động** và có tùy chọn CPU. Ollama tự chọn thiết bị theo cấu hình riêng. [PyTorch](https://pytorch.org/get-started/previous-versions/) · [Faster-Whisper](https://github.com/SYSTRAN/faster-whisper#gpu)
-- Để bật phân biệt người nói, chạy `install.bat -Diarization`. Chấp nhận điều khoản của Community-1 trên Hugging Face, rồi đăng nhập bằng Hugging Face CLI, đặt `HF_TOKEN` chỉ đọc hoặc trỏ `PYANNOTE_MODEL` đến thư mục mô hình đã tải. Dùng `download_models.bat -Diarization` để chuẩn bị mô hình. Quá trình nhận diện người nói diễn ra cục bộ sau khi có trọng số. [Cách tải và lưu Community-1](docs/models.md#phân-biệt-người-nói-bằng-pyannote)
-- Trình cài hỗ trợ kết hợp cờ, ví dụ `install.bat -Cuda -Diarization`. eSpeak NG và Piper dùng các giọng tổng hợp có sẵn. Dự án không cung cấp tính năng sao chép giọng cá nhân.
+`UPLOAD_CHUNK_BYTES` mặc định là 8 MiB và khớp `client_max_body_size` của Nginx. Nếu tăng kích thước chunk phía API, tăng cùng giới hạn proxy. `MAX_UPLOAD_BYTES` giới hạn một video, còn `UPLOAD_QUOTA_BYTES` là hạn mức mặc định cho tài khoản mới. MySQL lưu metadata và quyền truy cập. Tệp video được lưu trong volume media và chỉ phát hoặc tải qua API kiểm tra quyền sở hữu.
 
-## Xử lý video
+## Quy trình trên giao diện
 
-1. Tải video MP4, MKV, AVI, MOV hoặc WEBM. Kiểm tra thông tin FFprobe và chọn ngôn ngữ hoặc để tự phát hiện.
-2. Kiểm tra các đường âm thanh trong video. Có thể chỉ định đường thoại, nhạc và hiệu ứng có sẵn hoặc chọn BandIt để tách âm thanh đã trộn.
-3. Bắt đầu xử lý. Faster-Whisper tạo lời thoại có mốc thời gian. Qwen dịch từng nhóm câu với bộ nhớ ngữ cảnh cuộn gồm thông tin nhân vật, quan hệ và cách xưng hô. Bật bước duyệt để kiểm tra bản dịch trước khi tạo giọng.
-4. Sửa câu, mốc bắt đầu và kết thúc, người nói và giọng trong timeline. Nghe thử giọng, điều chỉnh tốc độ và cao độ. Các cấu hình giọng hỗ trợ các giọng tổng hợp có sẵn theo nhân vật. Kiểm tra các câu được đánh dấu vì vượt quá thời lượng dự kiến.
-5. Nghe các đường âm thanh đã tạo và chỉnh từ 0% đến 150%. Mặc định lời thoại gốc ở 0%, nhạc, hiệu ứng và lời thoại Việt ở 100%.
-6. Xuất MP4 hoặc MKV. Chọn phụ đề rời SRT, VTT, ASS, một đường phụ đề trong container, hoặc ghi chữ trực tiếp lên hình. Ghi chữ lên hình cần mã hóa lại video. Có thể giữ thêm đường âm thanh gốc.
+1. Tải MP4, MKV, AVI, MOV hoặc WEBM. Nếu mất kết nối, mở lại cùng tác vụ và chọn lại tệp nguồn để tiếp tục upload từ phần đã ghi.
+2. Chọn ngôn ngữ nguồn hoặc để tự động. Kiểm tra các đường âm thanh mà FFprobe nhận diện. Dùng các đường có sẵn hoặc BandIt để xử lý âm thanh đã trộn.
+3. Bắt đầu xử lý. Worker nhận dạng lời thoại và dịch theo lô với ngữ cảnh nhân vật. Bật bước duyệt để chỉnh câu, mốc thời gian, người nói và giọng trước khi tạo bản lồng tiếng.
+4. Nghe thử, chỉnh tốc độ giọng và cân bằng các đường thoại gốc, nhạc nền, hiệu ứng và thoại Việt từ 0% đến 150%. Xem cảnh báo đồng bộ trong timeline.
+5. Xuất MP4 hoặc MKV, tùy chọn giữ đường âm thanh gốc. Phụ đề có thể xuất rời SRT, VTT, ASS, gắn như một track hoặc ghi lên hình. Ghi lên hình cần mã hóa lại video. Những cấu hình tương thích ưu tiên stream copy.
 
-Video, tệp làm việc và `jobs.sqlite3` nằm trong `data/` mặc định. Đặt `VIDEO_TRANSLATOR_DATA` trước khi khởi động nếu cần lưu trên một ổ khác. Sao lưu thư mục dữ liệu khi máy chủ đã dừng nếu muốn giữ lịch sử tác vụ. Thông báo trạng thái công việc và nhật ký lỗi hiển thị trong giao diện. Một số thao tác phải chờ phiên suy luận hiện tại kết thúc trước khi tạm dừng hoặc hủy.
+Bạn có thể mở lại dự án để nhận trạng thái từ máy chủ. Đóng trang hoặc đăng xuất không dừng worker. Yêu cầu tạm dừng và hủy được nhận tại điểm kiểm tra an toàn, có thể cần chờ một phiên suy luận đang chạy.
 
-## Kiểm tra với video ngắn
+## Vận hành và sao lưu
 
-1. Bắt đầu với clip có tiếng nói rõ dài khoảng 10 đến 30 giây. Nếu kiểm tra BandIt, chọn clip có cả giọng nói và nhạc hoặc hiệu ứng. Bật duyệt bản dịch và chọn **Tự động** cho ngôn ngữ.
-2. Xác nhận các đường âm thanh đã tạo có thể nghe, lời gốc nhận đúng ngôn ngữ, bản dịch hợp ngữ cảnh, và các mốc khớp video. Thay một câu dịch, nghe thử và xuất MP4 với phụ đề rời.
-3. Mở tệp đã xuất và đối chiếu hình ảnh, âm thanh, thời lượng và phụ đề với clip gốc. Thử MKV và đường âm thanh gốc nếu cần các tùy chọn đó. Sau khi clip ngắn hoạt động, thử video dài hơn và theo dõi dung lượng tệp trung gian.
+Theo dõi log và trạng thái container khi cài đặt hoặc khi có tác vụ lỗi.
 
-Trên máy Linux, bản thử nghiệm 7 giây với ba đường âm thanh có sẵn và bản dịch nhập tay đã qua bước tạo giọng eSpeak NG, trộn và xuất MP4, MKV, SRT, VTT, ASS. MP4 ở chế độ sao chép luồng giữ nguyên cả 168 khung hình khi đối chiếu với nguồn. Môi trường kiểm thử trả HTTP 403 khi truy cập máy chủ tải trọng số, nên vẫn cần kiểm thử chuỗi AI tự động sau khi tải mô hình trên Windows. CUDA và video nhiều giờ cũng cần được xác minh trên máy đích.
+```sh
+docker compose ps
+docker compose logs --tail=100 api worker maintenance beat nginx
+```
 
-### Chẩn đoán
+`backup.bat` tạo một thư mục trong `backups/` gồm `database.sql` và `media.tar.gz`. Script sao lưu theo một thời điểm nhất quán bằng cách tạm dừng upload và worker. Giữ bản sao ngoài máy chủ. Sao lưu `.env`, chứng thư và các checkpoint cần giữ ở nơi bảo mật riêng. Thư mục có hậu tố `.partial` là bản sao lưu chưa hoàn thành.
 
-- **FFmpeg hoặc FFprobe báo thiếu**. Chạy `ffmpeg -version` và `ffprobe -version` trong terminal mới. Cài bản FFmpeg có `libass` để ghi phụ đề lên khung hình và có bộ mã hóa H.264 để xuất khi codec nguồn không tương thích.
-- **Ollama không sẵn sàng**. Chạy `ollama list` và kiểm tra `qwen2.5:7b`. Nếu muốn dùng ít RAM hơn, chạy `$env:OLLAMA_MODEL = 'qwen2.5:1.5b'` trong PowerShell, tải lại mô hình rồi khởi động từ terminal đó. Mô hình nhỏ hơn có thể dịch kém chính xác.
-- **CUDA thiếu DLL hoặc nhận sai thiết bị**. Cập nhật driver và kiểm tra `nvidia-smi`. Chọn CPU trong giao diện nếu CUDA hoặc phiên bản thư viện của Faster-Whisper chưa tương thích.
-- **Chỗ trống không đủ**. Chuyển `VIDEO_TRANSLATOR_DATA` sang ổ nhiều chỗ trống trước khi tải video. Nhiều đường WAV trung gian của video dài có thể chiếm vài GB mỗi giờ.
-- **Nhãn người nói chưa đúng**. Khi có tiếng chồng lấn, diarization và ASR có thể bỏ sót câu hoặc gán nhầm người nói. Diarization xử lý từng cửa sổ âm thanh dài khoảng tám phút. Nếu thiếu câu trùng ở phần nối, cùng một nhân vật có thể nhận nhiều nhãn và cần được gộp thủ công trong timeline.
+Trên Linux, dừng Nginx, API, worker xử lý và worker bảo trì trước khi chạy `mysqldump` và lưu volume media. Chạy những lệnh sau từ thư mục dự án. Sau khi sao lưu, khởi động lại các dịch vụ đã dừng.
 
-Mô hình dịch dùng bộ nhớ cuộn để giới hạn bộ nhớ sử dụng. Với phim dài, kiểm tra tên riêng, đại từ và quan hệ nhân vật trong bước duyệt. Tham khảo điều khoản của mô hình, giọng tổng hợp và nội dung video trước khi phân phối kết quả. [Giấy phép FFmpeg](https://ffmpeg.org/legal.html) · [Nguồn và giấy phép mô hình](docs/models.md)
+```sh
+mkdir -p backups/manual
+docker compose stop nginx beat maintenance worker api
+docker compose exec -T mysql sh /opt/vietdub/mysql-dump.sh > backups/manual/database.sql
+docker compose run --rm --no-deps -T --entrypoint tar api -C /srv/vietdub/data -czf - . > backups/manual/media.tar.gz
+docker compose start api worker maintenance beat nginx
+```
 
-Phiên bản backend và các thành phần AI nằm trong `requirements*.txt`. Frontend dùng lockfile của npm. React, Vite và FastAPI dùng giấy phép MIT, Uvicorn dùng BSD-3-Clause và SQLite thuộc phạm vi công cộng. [React](https://github.com/facebook/react/blob/main/LICENSE) · [Vite](https://github.com/vitejs/vite/blob/main/LICENSE) · [FastAPI](https://github.com/fastapi/fastapi/blob/master/LICENSE) · [Uvicorn](https://github.com/Kludex/uvicorn/blob/main/LICENSE.md) · [SQLite](https://www.sqlite.org/copyright.html)
+Kiểm tra khôi phục bằng một project Compose riêng và một port khác. Nạp `database.sql` bằng MySQL CLI vào cơ sở dữ liệu mới `vietdub`, rồi bung `media.tar.gz` vào volume media tương ứng khi dịch vụ ghi đang dừng. Cấu hình bảo trì có thể tái tạo hàng đợi từ trạng thái MySQL sau khi startup. [mysqldump](https://dev.mysql.com/doc/refman/8.4/en/mysqldump.html)
+
+### Nhập dự án từ bản chạy cục bộ cũ
+
+Dừng bản cũ và sao lưu thư mục chứa `jobs.sqlite3` cùng thư mục `jobs/`. Khởi động bản mới để MySQL tạo schema và tạo tài khoản sẽ nhận các dự án. Gắn bản sao lưu cũ dưới dạng chỉ đọc, chạy kiểm tra với `--dry-run`, rồi bỏ cờ đó để nhập. Thay đường dẫn và email trong ví dụ bằng giá trị của bạn.
+
+```sh
+docker compose run --rm --no-deps \
+  --volume /duong-dan/ban-sao-cu:/legacy:ro \
+  api python -m tools.import_legacy \
+  --legacy-data /legacy --owner-email user@example.com --dry-run
+```
+
+Tiện ích không ghi đè ID đã tồn tại. Tệp hợp lệ của dự án đã xuất hoặc đang duyệt được chuyển sang cấu trúc lưu trữ mới. Tác vụ chưa hoàn thành ở trạng thái xử lý được nhập về bản nháp. Mật khẩu và phiên đăng nhập cũ không được nhập.
+
+### Kiểm tra sẵn sàng
+
+1. Kiểm tra `docker compose ps` và `GET /api/ready`. Mở trang bằng trình duyệt và đăng nhập qua địa chỉ triển khai thực tế.
+2. Tải một clip có tiếng nói rõ dài 10 đến 30 giây. Ngắt rồi nối lại upload. Kiểm tra tiến trình, mở lại dự án khi đang xử lý và chờ bản dịch. Xác nhận tài khoản khác không đọc được dự án hoặc tệp.
+3. Sửa một câu, nghe thử giọng và xuất một bản MP4. Đối chiếu tiếng Việt, nhạc nền, phụ đề và thời lượng với bản gốc. Thử thêm MKV và đường âm thanh gốc khi cần.
+4. Kiểm tra trang quản trị và chạy một clip dài hơn sau khi clip ngắn hoạt động. Dung lượng trung gian tăng theo thời lượng. Dùng các tùy chọn tách nguồn, nhận dạng nhiều người và GPU sau khi mô hình tương ứng được chuẩn bị.
+
+Phiên bản thư viện Python nằm trong `requirements*.txt`, phiên bản frontend trong lockfile npm. Next.js, FastAPI và PyMySQL dùng MIT. Uvicorn và Celery dùng BSD-3-Clause. MySQL Community Server dùng GPLv2. Các mô hình và bộ giọng có giấy phép riêng. [Giấy phép Next.js](https://github.com/vercel/next.js/blob/canary/license.md) · [MySQL Community Server](https://www.mysql.com/products/community/) · [Nguồn và giấy phép mô hình](docs/models.md)

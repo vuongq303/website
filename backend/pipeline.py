@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 import hashlib
 import json
 import math
@@ -23,7 +24,27 @@ DIARIZATION_WINDOW = 480
 DIARIZATION_OVERLAP = 20
 TRANSLATION_BATCH_SIZE = 24
 MAX_SYNC_TEMPO = 1.30
-CACHE_VERSION = 1
+CACHE_VERSION = 2
+STAGES = (
+    "probe", "extract", "separate", "transcribe", "diarize", "translate",
+    "synthesize", "synchronize", "mix", "subtitles", "export",
+)
+STAGE_INDEX = {stage: index for index, stage in enumerate(STAGES)}
+
+
+@dataclass
+class StageResult:
+    result: dict = field(default_factory=dict)
+    metadata: dict | None = None
+    state: str | None = None
+    message: str | None = None
+
+
+def following_stage(stage: str, options: dict) -> tuple[str, int]:
+    index = STAGE_INDEX[stage] + 1
+    if stage == "transcribe" and not options.get("diarize"):
+        index += 1
+    return STAGES[index], index
 
 
 def read_json(path: Path) -> dict | list:
@@ -69,10 +90,7 @@ def _stage_progress(report: Report, check: Check, stage: str, begin: float,
 def _require_disk_space(job_dir: Path, source: Path, duration: float) -> None:
     # Six stereo PCM tracks, a second copy of the picture, and transcoding headroom.
     working_bytes = math.ceil(duration * 48_000 * 2 * 4 * 6) + source.stat().st_size
-    completed_files = (
-        "dialogue.wav", "music.wav", "effects.wav", "translated.wav",
-        "mixed.wav", "output.mp4", "output.mkv",
-    )
+    completed_files = ("dialogue.wav", "music.wav", "effects.wav", "translated.wav", "mixed.wav")
     existing = sum((job_dir / name).stat().st_size for name in completed_files
                    if (job_dir / name).is_file())
     needed = max(0, working_bytes - existing) + 256 * 1024**2
@@ -138,13 +156,7 @@ def _recognize(dialogue: Path, cache: Path, duration: float, options: dict,
                     })
             advance(last)
 
-        unmatched = 0
-        if options.get("diarize") and segments:
-            transcriber.close()
-            unmatched = _diarize_windows(
-                transcriber, dialogue, window_audio, cache, segments, duration, report, check
-            )
-        result = {"language": language, "segments": segments, "diarization_unmatched": unmatched}
+        result = {"language": language, "segments": segments}
         write_json(manifest, result)
         return result
     finally:
@@ -552,110 +564,254 @@ def _render_signature(timeline: dict, options: dict) -> str:
     return _digest([inputs, timeline.get("speakers"), options.get("voice")])
 
 
-def run(job_dir: Path, source: Path, options: dict, report: Report, check: Check) -> dict:
-    check()
-    report("probe", 0.01, "Đang đọc thông tin video bằng FFprobe")
+@dataclass
+class JobFiles:
+    source: Path
+    work: Path
+    output: Path
+    options: dict
+    info: dict
+
+    def __post_init__(self):
+        stat = self.source.stat()
+        self.stem_streams = {
+            name: self.options[f"{name}_stream"]
+            for name in ("dialogue", "music", "effects")
+            if self.options.get(f"{name}_stream") is not None
+        }
+        source_settings = [self.options.get("audio_stream"), self.options.get("separation"), self.stem_streams]
+        self.source_key = _digest([CACHE_VERSION, stat.st_size, stat.st_mtime_ns, source_settings])
+        speech_key = _digest([self.options.get("language"), bool(self.options.get("diarize"))])
+        self.cache = self.work / "cache" / self.source_key
+        self.speech_cache = self.cache / speech_key
+        self.timeline_key = f"{self.source_key}/{speech_key}"
+        self.stems = {name: self.work / f"{name}.wav" for name in ("dialogue", "music", "effects")}
+        self.speech_cache.mkdir(parents=True, exist_ok=True)
+        self.prepared = self.cache / "source_audio.wav"
+        self.stem_marker = self.work / "stems.json"
+        self.timeline_path = self.work / "timeline.json"
+        self.duration = float(self.info["duration"])
+        self.translated = self.work / "translated.wav"
+        self.mixed = self.work / "mixed.wav"
+
+    def timeline(self) -> dict:
+        return read_json(self.timeline_path)
+
+
+def _probe_source(source: Path, report: Report, check: Check) -> StageResult:
+    report("probe", 0.0, "Đang đọc thông tin video bằng FFprobe")
     info = media.probe(source)
+    check()
     duration = float(info["duration"])
-    if not math.isfinite(duration) or duration <= 0:
-        raise RuntimeError("FFprobe không xác định được thời lượng video.")
-    if not info["audio_tracks"]:
+    if not info.get("width") or not info.get("height") or not math.isfinite(duration) or duration <= 0:
+        raise RuntimeError("Tệp không có hình ảnh video hoặc thời lượng hợp lệ.")
+    return StageResult(metadata=info, state="draft", message="Đã đọc thông tin video.")
+
+
+def _extract_source_audio(files: JobFiles, report: Report, check: Check) -> StageResult:
+    if not files.info["audio_tracks"]:
         raise RuntimeError("Video không có đường âm thanh để dịch.")
-    _require_disk_space(job_dir, source, duration)
+    _require_disk_space(files.work, files.source, files.duration)
+    track = media.select_audio_track(files.info["audio_tracks"], files.options.get("audio_stream"))
+    message = "Đang tách đường âm thanh nguồn"
+    if not files.prepared.is_file():
+        report("extract", 0.0, message, 0.0)
+        media.extract_audio(
+            files.source, files.prepared, track["index"], check=check, total_duration=files.duration,
+            progress=_stage_progress(report, check, "extract", 0.0, 0.08, files.duration, message),
+        )
+    report("extract", 0.08, "Đã tách đường âm thanh nguồn", files.duration)
+    return StageResult(result={"audio_stream": track["index"]})
 
-    stat = source.stat()
-    stem_streams = options.get("stem_streams") or {
-        name: options[f"{name}_stream"]
-        for name in ("dialogue", "music", "effects")
-        if options.get(f"{name}_stream") is not None
-    }
-    stem_settings = [options.get("audio_stream"), options.get("separation"), stem_streams]
-    source_key = _digest([CACHE_VERSION, stat.st_size, stat.st_mtime_ns, stem_settings])
-    cache = job_dir / "cache" / source_key
-    cache.mkdir(parents=True, exist_ok=True)
-    completed_stems = read_json(job_dir / "stems.json") if (job_dir / "stems.json").exists() else {}
-    stems = {name: job_dir / f"{name}.wav" for name in ("dialogue", "music", "effects")}
-    if completed_stems.get("key") != source_key or not all(path.is_file() for path in stems.values()):
-        # Invalidate before separation so a paused or failed overwrite never looks complete.
-        (job_dir / "stems.json").unlink(missing_ok=True)
-        for path in stems.values():
+
+def _separate_audio(files: JobFiles, report: Report, check: Check) -> StageResult:
+    cache = read_json(files.stem_marker) if files.stem_marker.exists() else {}
+    mode = files.options.get("separation") or "auto"
+    if cache.get("key") != files.source_key or not all(path.is_file() for path in files.stems.values()):
+        files.stem_marker.unlink(missing_ok=True)
+        for path in files.stems.values():
             path.unlink(missing_ok=True)
-        progress = _stage_progress(report, check, "separate", 0.05, 0.29, duration,
-                                   "Đang tách các đường âm thanh")
-        stems = media.separate(
-            source, job_dir, info, stream=options.get("audio_stream"),
-            device=options.get("device") or "auto", mode=options.get("separation") or "auto",
-            stem_streams=stem_streams or None, check=check, progress=progress,
+        message = "Đang chuẩn bị các đường âm thanh"
+        report("separate", 0.08, message, 0.0)
+        media.separate(
+            files.source, files.work, files.info, stream=files.options.get("audio_stream"),
+            device=files.options.get("device") or "auto", mode=mode,
+            stem_streams=files.stem_streams or None, prepared_mix=files.prepared, check=check,
+            progress=_stage_progress(report, check, "separate", 0.08, 0.29, files.duration, message),
         )
         check()
-        write_json(job_dir / "stems.json", {"key": source_key})
-    stems_message = "Đã chuẩn bị ba đường âm thanh gốc"
-    if options.get("separation") == "none":
-        stems_message = "Dùng âm thanh gốc chưa tách, hai đường nhạc và hiệu ứng để trống"
-    report("separate", 0.29, stems_message, duration)
+        write_json(files.stem_marker, {"key": files.source_key})
+    files.prepared.unlink(missing_ok=True)
+    message = "Đã chuẩn bị ba đường âm thanh gốc"
+    if mode == "none":
+        message = "Dùng âm thanh gốc chưa tách, hai đường nhạc và hiệu ứng để trống"
+    report("separate", 0.29, message, files.duration)
+    return StageResult(result={"stem_mode": mode})
 
-    speech_key = _digest([options.get("language"), bool(options.get("diarize"))])
-    speech_cache = cache / speech_key
-    speech_cache.mkdir(exist_ok=True)
-    timeline_path = job_dir / "timeline.json"
-    timeline = read_json(timeline_path) if timeline_path.exists() else {}
-    timeline_key = f"{source_key}/{speech_key}"
-    if timeline.get("_source_key") != timeline_key:
-        recognized = _recognize(stems["dialogue"], speech_cache, duration, options, report, check)
-        timeline = _prepare_timeline(recognized, speech_cache, report, check)
-        timeline.update({"duration": duration, "_source_key": timeline_key})
-        write_json(timeline_path, timeline)
 
-    result = {"language": timeline["language"], "duration": duration, "segments": len(timeline["segments"])}
-    if options.get("review", True) and not options.get("render"):
-        report("review", 0.70, "Có thể chỉnh bản dịch, thời điểm và giọng nhân vật", duration)
-        return {**result, "state": "review"}
-
-    translated = job_dir / "translated.wav"
-    signature = _render_signature(timeline, options)
-    if timeline.get("_render_key") != signature or not translated.is_file():
-        rendered_cache = speech_cache / "tts"
-        rendered_cache.mkdir(exist_ok=True)
-        report("synthesize", 0.70, "Đang tạo lời thoại tiếng Việt")
-        clips = _render_clips(timeline, rendered_cache, options, report, check, duration)
-        draft_audio = job_dir / "translated.tmp.wav"
-        media.build_dialogue(
-            clips, draft_audio, duration, check=check,
-            progress=_stage_progress(report, check, "synchronize", 0.86, 0.91, duration,
-                                     "Đang đặt lời thoại lên dòng thời gian"),
-        )
-        check()
-        draft_audio.replace(translated)
-        timeline["_render_key"] = signature
-        write_json(timeline_path, timeline)
-    else:
-        report("synchronize", 0.91, "Đã dùng lại lời thoại tiếng Việt", duration)
-
-    mixed = job_dir / "mixed.wav"
-    media.mix_audio(
-        {**stems, "translated": translated}, mixed, options.get("levels") or {}, duration,
-        check=check, progress=_stage_progress(report, check, "mix", 0.91, 0.95,
-                                             duration, "Đang trộn bốn đường âm thanh"),
+def _transcribe_audio(files: JobFiles, report: Report, check: Check) -> StageResult:
+    report("transcribe", 0.29, "Đang nhận diện lời thoại", 0.0)
+    recognized = _recognize(
+        files.stems["dialogue"], files.speech_cache, files.duration, files.options, report, check,
     )
+    return StageResult(result={"language": recognized["language"], "segments": len(recognized["segments"])})
 
-    subtitle_lines = [
+
+def _identify_speakers(files: JobFiles, report: Report, check: Check) -> StageResult:
+    report("diarize", 0.50, "Đang phân biệt người nói", 0.0)
+    checkpoint = files.speech_cache / "diarized.json"
+    if checkpoint.is_file():
+        result = read_json(checkpoint)
+    else:
+        result = read_json(files.speech_cache / "recognized.json")
+        device = files.options.get("device")
+        if result["segments"]:
+            transcriber = Transcriber(device=device if device in {"cpu", "cuda"} else None)
+            window_audio = files.speech_cache / "diarize-window.wav"
+            try:
+                result["diarization_unmatched"] = _diarize_windows(
+                    transcriber, files.stems["dialogue"], window_audio, files.speech_cache,
+                    result["segments"], files.duration, report, check,
+                )
+            finally:
+                window_audio.unlink(missing_ok=True)
+                transcriber.close()
+        write_json(checkpoint, result)
+    report("diarize", 0.52, "Đã chuẩn bị nhãn người nói", files.duration)
+    return StageResult(result={"diarization_unmatched": result.get("diarization_unmatched", 0)})
+
+
+def _translate_audio(files: JobFiles, report: Report, check: Check) -> StageResult:
+    report("translate", 0.52, "Đang chuẩn bị bản dịch", files.duration)
+    timeline = files.timeline() if files.timeline_path.is_file() else {}
+    if timeline.get("_source_key") != files.timeline_key:
+        name = "diarized.json" if files.options.get("diarize") else "recognized.json"
+        recognized = read_json(files.speech_cache / name)
+        timeline = _prepare_timeline(recognized, files.speech_cache, report, check)
+        timeline.update({"duration": files.duration, "_source_key": files.timeline_key})
+        check()
+        write_json(files.timeline_path, timeline)
+    report("translate", 0.70, "Đã chuẩn bị bản dịch", files.duration)
+    result = {"language": timeline["language"], "duration": files.duration, "segments": len(timeline["segments"])}
+    if files.options.get("review", True) and not files.options.get("render"):
+        return StageResult(result=result, state="review", message="Bản dịch đã sẵn sàng để chỉnh sửa.")
+    return StageResult(result=result)
+
+
+def _synthesize_audio(files: JobFiles, report: Report, check: Check) -> StageResult:
+    timeline = files.timeline()
+    signature = _render_signature(timeline, files.options)
+    if timeline.get("_render_key") != signature or not files.translated.is_file():
+        cache = files.speech_cache / "tts"
+        cache.mkdir(exist_ok=True)
+        checkpoint = cache / f"clips-{signature}.json"
+        if not checkpoint.is_file():
+            report("synthesize", 0.70, "Đang tạo lời thoại tiếng Việt", 0.0)
+            clips = _render_clips(timeline, cache, files.options, report, check, files.duration)
+            relative_clips = [{**clip, "path": clip["path"].name} for clip in clips]
+            check()
+            write_json(files.timeline_path, timeline)
+            write_json(checkpoint, relative_clips)
+    report("synthesize", 0.86, "Đã chuẩn bị giọng đọc tiếng Việt", files.duration)
+    return StageResult()
+
+
+def _synchronize_audio(files: JobFiles, report: Report, check: Check) -> StageResult:
+    timeline = files.timeline()
+    signature = _render_signature(timeline, files.options)
+    if timeline.get("_render_key") != signature or not files.translated.is_file():
+        cache = files.speech_cache / "tts"
+        clips = read_json(cache / f"clips-{signature}.json")
+        clips = [{**clip, "path": cache / clip["path"]} for clip in clips]
+        message = "Đang đặt lời thoại lên dòng thời gian"
+        report("synchronize", 0.86, message, 0.0)
+        media.build_dialogue(
+            clips, files.translated, files.duration, check=check,
+            progress=_stage_progress(report, check, "synchronize", 0.86, 0.91, files.duration, message),
+        )
+        check()
+        timeline["_render_key"] = signature
+        write_json(files.timeline_path, timeline)
+    report("synchronize", 0.91, "Đã đồng bộ lời thoại tiếng Việt", files.duration)
+    return StageResult()
+
+
+def _mix_audio(files: JobFiles, report: Report, check: Check) -> StageResult:
+    message = "Đang trộn bốn đường âm thanh"
+    report("mix", 0.91, message, 0.0)
+    media.mix_audio(
+        {**files.stems, "translated": files.translated}, files.mixed, files.options.get("levels") or {},
+        files.duration, check=check,
+        progress=_stage_progress(report, check, "mix", 0.91, 0.95, files.duration, message),
+    )
+    report("mix", 0.95, "Đã trộn âm thanh", files.duration)
+    return StageResult()
+
+
+def _write_subtitles(files: JobFiles, report: Report, check: Check) -> StageResult:
+    report("subtitles", 0.95, "Đang tạo phụ đề", files.duration)
+    subtitle_mode = files.options.get("subtitle_mode") or "sidecar"
+    files.output.mkdir(parents=True, exist_ok=True)
+    if subtitle_mode == "none":
+        for suffix in ("srt", "vtt", "ass"):
+            (files.output / f"subtitles.{suffix}").unlink(missing_ok=True)
+        return StageResult(result={"subtitles": []})
+    timeline = files.timeline()
+    lines = [
         {**line, "translation": line.get("spoken_translation") or line["translation"]}
         for line in timeline["segments"]
     ]
-    subtitles = media.write_subtitles(subtitle_lines, job_dir)
-    requested_format = options.get("format") or "mp4"
-    if requested_format not in {"mp4", "mkv"}:
-        raise ValueError(f"Định dạng xuất không hợp lệ: {requested_format}")
-    output = job_dir / f"output.{requested_format}"
-    subtitle_mode = options.get("subtitle_mode") or "sidecar"
+    check()
+    subtitles = media.write_subtitles(lines, files.output)
+    return StageResult(result={"subtitles": [path.name for path in subtitles.values()]})
+
+
+def _export_video(files: JobFiles, report: Report, check: Check) -> StageResult:
+    message = "Đang ghép video và âm thanh"
+    report("export", 0.96, message, 0.0)
+    fmt = files.options.get("format") or "mp4"
+    if fmt not in {"mp4", "mkv"}:
+        raise ValueError(f"Định dạng xuất không hợp lệ: {fmt}")
+    files.output.mkdir(parents=True, exist_ok=True)
+    subtitles = {suffix: files.output / f"subtitles.{suffix}" for suffix in ("srt", "vtt", "ass")}
+    output = files.output / f"output.{fmt}"
+    subtitle_mode = files.options.get("subtitle_mode") or "sidecar"
     codec_mode = media.export_video(
-        source, mixed, output, subtitles=subtitles,
-        subtitle_mode=subtitle_mode if timeline["segments"] else "none",
-        keep_original=bool(options.get("keep_original")),
-        original_stream=options.get("audio_stream"), total_duration=duration, check=check,
-        progress=_stage_progress(report, check, "export", 0.95, 0.99,
-                                 duration, "Đang ghép video và âm thanh"),
+        files.source, files.mixed, output, subtitles=subtitles,
+        subtitle_mode=subtitle_mode if files.timeline()["segments"] else "none",
+        keep_original=bool(files.options.get("keep_original")), original_stream=files.options.get("audio_stream"),
+        total_duration=files.duration, check=check,
+        progress=_stage_progress(report, check, "export", 0.96, 0.99, files.duration, message),
     )
     check()
-    report("completed", 1.0, "Đã xuất video", duration)
-    return {**result, "state": "completed", "output": output.name, "video_mode": codec_mode}
+    report("export", 1.0, "Đã xuất video", files.duration)
+    return StageResult(
+        state="completed", message="Đã tạo video và các tệp xuất.",
+        result={"output": output.name, "video_mode": codec_mode},
+    )
+
+
+HANDLERS = {
+    "extract": _extract_source_audio,
+    "separate": _separate_audio,
+    "transcribe": _transcribe_audio,
+    "diarize": _identify_speakers,
+    "translate": _translate_audio,
+    "synthesize": _synthesize_audio,
+    "synchronize": _synchronize_audio,
+    "mix": _mix_audio,
+    "subtitles": _write_subtitles,
+    "export": _export_video,
+}
+
+
+def execute(stage: str, source: Path, work: Path, output: Path, options: dict, metadata: dict,
+            report: Report, check: Check) -> StageResult:
+    """Execute one durable stage. Each handler can repeat after interruption."""
+    check()
+    if stage == "probe":
+        return _probe_source(source, report, check)
+    files = JobFiles(source, work, output, options, metadata)
+    result = HANDLERS[stage](files, report, check)
+    check()
+    return result

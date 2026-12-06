@@ -9,13 +9,15 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import wave
 from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import Request
+
+from .system import MODELS, ROOT, ollama_opener, ollama_url
 
 
 class AIError(RuntimeError):
@@ -27,7 +29,6 @@ class _RetryOnCPU(AIError):
 
 
 Progress = Callable[[float], None]
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _cuda_available() -> bool:
@@ -204,37 +205,22 @@ class Transcriber:
         self._whisper = None
         self._speaker_pipeline = None
         self.device = None
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
+        torch = sys.modules.get("torch")
+        if torch is not None and torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
 
 
 class OllamaClient:
     def __init__(self, url: str | None = None, model: str | None = None, *, timeout: float = 300):
-        configured_url = url or os.getenv("OLLAMA_URL")
-        self.url = (configured_url or "http://127.0.0.1:11434").rstrip("/")
         try:
-            endpoint = urlsplit(self.url)
-            port = endpoint.port
+            self.url = ollama_url(url)
         except ValueError as error:
-            raise AIError("OLLAMA_URL không hợp lệ.") from error
-        if (
-            endpoint.scheme != "http"
-            or endpoint.hostname not in {"127.0.0.1", "::1", "localhost"}
-            or port == 0
-            or endpoint.username is not None
-            or endpoint.path
-            or endpoint.query
-            or endpoint.fragment
-        ):
-            raise AIError("OLLAMA_URL phải là địa chỉ HTTP cục bộ, ví dụ http://127.0.0.1:11434.")
+            raise AIError(str(error)) from error
         self.model = model or os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
         if self.model.endswith((":cloud", "-cloud")):
             raise AIError("Hãy chọn một mô hình Ollama đã được tải xuống máy.")
         self.timeout = timeout
-        self._opener = build_opener(ProxyHandler({}), _NoRedirect())
+        self._opener = ollama_opener()
         self._used = False
 
     def _post(self, route: str, payload: dict, timeout: float) -> dict:
@@ -303,29 +289,29 @@ _ESPEAK_VOICES = (
 
 class VietnameseTTS:
     def __init__(self, voice_dir: str | Path | None = None):
-        directory = voice_dir or os.getenv("PIPER_VOICE_DIR") or PROJECT_ROOT / "models" / "piper"
+        directory = voice_dir or os.getenv("PIPER_VOICE_DIR") or MODELS / "piper"
         self.voice_dir = Path(directory).expanduser()
         if not self.voice_dir.is_absolute():
-            self.voice_dir = PROJECT_ROOT / self.voice_dir
+            self.voice_dir = ROOT / self.voice_dir
         self._piper_models = {}
 
-    def _piper_installed(self, voice: str) -> bool:
+    def _piper_installed(self, voice: str, *, check_runtime: bool = True) -> bool:
         return (
             (self.voice_dir / f"{voice}.onnx").is_file()
             and (self.voice_dir / f"{voice}.onnx.json").is_file()
-            and importlib.util.find_spec("piper_tts") is not None
+            and (not check_runtime or importlib.util.find_spec("piper_tts") is not None)
         )
 
     @staticmethod
     def _espeak_binary() -> str | None:
         return shutil.which(os.getenv("ESPEAK_NG", "espeak-ng"))
 
-    def voices(self) -> list[dict]:
+    def voices(self, *, check_runtime: bool = True) -> list[dict]:
         espeak_available = self._espeak_binary() is not None
         piper_voices = [
             {
                 "id": voice, "name": name, "gender": gender, "region": region,
-                "engine": "piper", "available": self._piper_installed(voice),
+                "engine": "piper", "available": self._piper_installed(voice, check_runtime=check_runtime),
             }
             for voice, name, gender, region in _PIPER_VOICES
         ]
