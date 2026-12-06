@@ -1,0 +1,25 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import capability, gb, heading, icon %}
+{% set page_key = 'settings' %}
+{% set page_title = 'Cài đặt' %}
+{% block content %}
+<div class="page-heading"><div><h1>Cài đặt</h1><p>Điều chỉnh hiển thị và kiểm tra tài khoản.</p></div></div>
+<section class="card preferences-card">
+  {{ heading('settings','Hiển thị') }}
+  <label class="field" for="theme-setting"><span>Giao diện</span>
+    <div class="select-wrap"><select id="theme-setting" data-theme-setting>
+      <option value="dark">Tối</option>
+      <option value="light">Sáng</option>
+      <option value="system">Theo hệ thống</option>
+    </select>{{ icon('down',15,'select-chevron') }}</div>
+  </label>
+  <p class="job-notice">Lưu theo trình duyệt này.</p>
+</section>
+<section class="card jobs-card">
+  {{ heading('shield','Tài khoản') }}
+  <ul class="system-list">
+    <li><strong>Email</strong><span>{{ user.email }}</span></li>
+    <li><strong>Vai trò</strong><span>{{ 'Quản trị viên' if user.role == 'admin' else 'Người dùng' }}</span></li>
+  </ul>
+</section>
+{% endblock %}

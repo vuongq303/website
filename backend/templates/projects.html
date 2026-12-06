@@ -1,0 +1,12 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import heading, icon %}
+{% set page_key = 'projects' %}
+{% set page_title = 'Dự án' %}
+{% block content %}
+<div class="page-heading"><div><h1>Dự án của bạn</h1><p>Mở video để chỉnh lời thoại, chọn giọng đọc hoặc xuất kết quả.</p></div><a href="/upload" class="button primary">{{ icon('plus') }} Tải video</a></div>
+<section class="card jobs-card" data-feed-jobs>
+  {{ heading('folder','Tất cả dự án') }}
+  <p class="feed-note" data-feed-note hidden role="status">Đang kết nối lại với hàng đợi.</p>
+  {% with view='projects' %}{% include 'fragments/job_list.html' %}{% endwith %}
+</section>
+{% endblock %}

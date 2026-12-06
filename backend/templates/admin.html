@@ -1,0 +1,8 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import icon %}
+{% set page_key = 'admin' %}
+{% set page_title = 'Quản trị' %}
+{% block content %}
+<div class="page-heading"><div><h1>Quản trị máy chủ</h1><p>Theo dõi tài nguyên, worker và hàng đợi xử lý.</p></div><button type="button" class="button quiet compact" hx-get="/fragments/admin" hx-target="#admin-resources" hx-swap="outerHTML">{{ icon('refresh',16) }} Làm mới</button></div>
+{% include 'fragments/admin.html' %}
+{% endblock %}

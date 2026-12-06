@@ -1,0 +1,32 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import heading, icon %}
+{% set page_key = 'dashboard' %}
+{% set page_title = 'Tổng quan' %}
+{% block scripts %}<script type="module" src="/static/upload.js"></script>{% endblock %}
+{% block content %}
+<section class="hero">
+  <div class="hero-copy">
+    <h1>Dịch &amp; lồng tiếng video</h1>
+    <p>Chuyển lời thoại trong video sang tiếng Việt bằng AI chạy trên máy chủ.</p>
+  </div>
+  <div class="hero-wave" aria-hidden="true">
+  {% for bar in [3,4,7,15,10,6,16,28,18,11,22,36,46,26,17,31,53,67,47,25,41,60,76,58,27,38,66,52,31,14,26,38,22,10,16,23,13,8,5,3] %}
+    <i style="--height:{{ bar }}px;--strength:{{ 0.13 + bar / 110 }}"></i>
+  {% endfor %}
+  </div>
+</section>
+<div class="dashboard-grid">
+  {% include 'fragments/upload.html' %}
+  <section class="card dashboard-side">
+    {{ heading('queue','Theo dõi công việc') }}
+    <a href="/projects" class="dashboard-link"><span class="heading-icon">{{ icon('folder') }}</span><span><strong>Dự án</strong><small>Xem và chỉnh sửa các video đã tải lên.</small></span>{{ icon('chevron') }}</a>
+    <a href="/queue" class="dashboard-link"><span class="heading-icon">{{ icon('clock') }}</span><span><strong>Hàng đợi</strong><small>Theo dõi tác vụ đang chạy trên máy chủ.</small></span>{{ icon('chevron') }}</a>
+    <a href="/exports" class="dashboard-link"><span class="heading-icon">{{ icon('download') }}</span><span><strong>Tệp đã xuất</strong><small>Tải về video và phụ đề đã tạo.</small></span>{{ icon('chevron') }}</a>
+  </section>
+</div>
+<section class="card jobs-card" data-feed-jobs>
+  {% call heading('queue','Tác vụ gần đây') %}<a href="/projects" class="button quiet compact">Xem tất cả {{ icon('chevron',16) }}</a>{% endcall %}
+  <p class="feed-note" data-feed-note hidden role="status">Đang kết nối lại với hàng đợi.</p>
+  {% with view='dashboard' %}{% include 'fragments/job_list.html' %}{% endwith %}
+</section>
+{% endblock %}

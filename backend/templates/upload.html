@@ -1,0 +1,8 @@
+{% extends 'base.html' %}
+{% set page_key = 'upload' %}
+{% set page_title = 'Tải video' %}
+{% block scripts %}<script type="module" src="/static/upload.js"></script>{% endblock %}
+{% block content %}
+<div class="page-heading"><div><h1>Tải video lên</h1><p>Video được gửi theo từng phần và lưu trên máy chủ.</p></div></div>
+{% include 'fragments/upload.html' %}
+{% endblock %}

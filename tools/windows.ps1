@@ -2,178 +2,168 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('Install', 'Models', 'Start', 'Stop', 'Update', 'Backup')]
     [string]$Action,
-    [switch]$Gpu,
-    [switch]$Https,
-    [switch]$SkipModels,
+    [switch]$Cpu,
+    [switch]$Cuda,
+    [switch]$Diarization,
+    [switch]$Piper,
     [switch]$SkipBandit,
+    [string]$BanditFile,
+    [string]$BanditSHA256,
     [switch]$NoBrowser
 )
 
 $ErrorActionPreference = 'Stop'
 $repository = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $repository
-$compose = @('compose', '-f', 'docker-compose.yml')
-if ($Gpu) { $compose += @('-f', 'docker-compose.gpu.yml') }
-if ($Https) { $compose += @('-f', 'docker-compose.https.yml') }
+$venv = Join-Path $repository '.venv\Scripts\python.exe'
+$pythonCheck = "import platform, sys; raise SystemExit(sys.version_info[:2] != (3, 11) or platform.machine().lower() not in ('amd64', 'x86_64'))"
 
-function Invoke-Docker([string[]]$Arguments) {
-    & $docker @Arguments | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "Docker command failed with exit code $LASTEXITCODE." }
+function Update-ExecutablePath {
+    $env:Path = (@(
+        $env:Path
+        [Environment]::GetEnvironmentVariable('Path', 'Machine')
+        [Environment]::GetEnvironmentVariable('Path', 'User')
+        "$env:LOCALAPPDATA\Microsoft\WinGet\Links"
+        "$env:ProgramFiles\WinGet\Links"
+        "$env:LOCALAPPDATA\Programs\Ollama"
+        "$env:ProgramFiles\eSpeak NG"
+        "$env:ProgramFiles\eSpeak-NG"
+        "$env:ProgramFiles\NVIDIA Corporation\NVSMI"
+    ) | Where-Object { $_ }) -join ';'
 }
 
-function Invoke-Compose([string[]]$Arguments) {
-    Invoke-Docker ($compose + $Arguments)
+function Find-Executable([string]$Name) {
+    Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1 -ExpandProperty Source
 }
 
-function New-DatabasePassword {
-    $buffer = [byte[]]::new(32)
-    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
-    try { $rng.GetBytes($buffer) } finally { $rng.Dispose() }
-    return [BitConverter]::ToString($buffer).Replace('-', '').ToLowerInvariant()
+function Invoke-Checked([string]$Executable, [string[]]$Arguments) {
+    & $Executable @Arguments | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "$(Split-Path -Leaf $Executable) failed with exit code $LASTEXITCODE." }
 }
 
-function Initialize-Environment {
-    if (Test-Path -LiteralPath '.env') { return }
+function Install-Package([string]$Id) {
+    $winget = Find-Executable 'winget.exe'
+    if (-not $winget) { throw "Missing $Id. Install Microsoft App Installer or the official package from README.md." }
+    Invoke-Checked $winget @('install', '--exact', '--id', $Id, '--source', 'winget',
+        '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity')
+    Update-ExecutablePath
+}
 
-    $email = (Read-Host 'Enter the initial administrator email').Trim()
-    if ($email -notmatch '^[^\s@]+@[^\s@]+\.[^\s@]+$') { throw 'Enter a valid email address.' }
-    $secret = Read-Host 'Enter the initial administrator password (at least 12 characters)' -AsSecureString
-    if ($secret.Length -lt 12) { throw 'The administrator password must have at least 12 characters.' }
-    $secretHandle = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
-    try {
-        $password = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($secretHandle)
-        $escaped = $password.Replace('\', '\\').Replace('"', '\"').Replace('$', '$$')
-        $settings = [IO.File]::ReadAllText((Join-Path $repository '.env.example'))
-        $settings = $settings.Replace('replace-db-admin-password', (New-DatabasePassword))
-        $settings = $settings.Replace('replace-db-app-password', (New-DatabasePassword))
-        $settings = [regex]::Replace($settings, '(?m)^ADMIN_EMAIL=\r?$', [Text.RegularExpressions.MatchEvaluator]{
-            "ADMIN_EMAIL='$($email.Replace("'", "\'"))'"
-        })
-        $settings = $settings.Replace('ADMIN_PASSWORD=', ('ADMIN_PASSWORD="' + $escaped + '"'))
-        [IO.File]::WriteAllText((Join-Path $repository '.env'), $settings, [Text.UTF8Encoding]::new($false))
-    } finally {
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($secretHandle)
-        $secret.Dispose()
+function Require-Executable([string]$Name, [string]$Id) {
+    $command = Find-Executable $Name
+    if (-not $command) {
+        Install-Package $Id
+        $command = Find-Executable $Name
     }
+    if (-not $command) { throw "Missing $Name. Check PATH after installation." }
+    return $command
 }
 
-function Install-Models {
-    $null = New-Item -ItemType Directory -Path 'models' -Force
-    $settings = Get-Content -LiteralPath '.env'
-    $configuredModel = $settings | Where-Object { $_ -match '^OLLAMA_MODEL=' } | Select-Object -First 1
-    $model = if ($env:OLLAMA_MODEL) { $env:OLLAMA_MODEL } elseif ($configuredModel) {
-        $configuredModel.Substring('OLLAMA_MODEL='.Length).Trim().Trim('"').Trim("'")
-    } else { 'qwen2.5:7b' }
-    if ($model -notmatch '^[a-zA-Z0-9][a-zA-Z0-9_.:/-]+$' -or $model -match '[:-]cloud$') {
-        throw 'OLLAMA_MODEL must name a downloadable local model.'
-    }
-
-    Invoke-Compose @('up', '-d', '--wait', 'ollama')
-    Invoke-Compose @('exec', '-T', 'ollama', 'ollama', 'pull', $model)
-    $arguments = @('--profile', 'tools', 'run', '--build', '--rm', '--no-deps', '-T')
-    if ($env:HF_TOKEN) { $arguments += @('-e', 'HF_TOKEN') }
-    $arguments += 'models'
-    if ($SkipBandit) { $arguments += '--skip-bandit' }
-    Invoke-Compose $arguments
-}
-
-function Get-SiteAddress {
-    $scheme = if ($Https) { 'https' } else { 'http' }
-    $defaultPort = if ($Https) { '443' } else { '8765' }
-    $variable = if ($Https) { 'HTTPS_PORT' } else { 'HTTP_PORT' }
-    $configuredPort = [Environment]::GetEnvironmentVariable($variable)
-    if (-not $configuredPort) {
-        $entry = Get-Content -LiteralPath '.env' | Where-Object { $_ -match "^$variable=\d+$" } | Select-Object -First 1
-        if ($entry) { $configuredPort = ($entry -split '=', 2)[1] }
-    }
-    $port = if ($configuredPort) { $configuredPort } else { $defaultPort }
-    if ($Https) {
-        $configuredOrigins = [Environment]::GetEnvironmentVariable('PUBLIC_ORIGINS')
-        if (-not $configuredOrigins) {
-            $entry = Get-Content -LiteralPath '.env' | Where-Object { $_ -match '^PUBLIC_ORIGINS=' } | Select-Object -First 1
-            if ($entry) { $configuredOrigins = ($entry -split '=', 2)[1].Trim().Trim('"').Trim("'") }
-        }
-        $origin = ($configuredOrigins -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^https://' } | Select-Object -First 1
-        if ($origin) { return $origin }
-    }
-    $bindAddress = [Environment]::GetEnvironmentVariable('HTTP_BIND')
-    if (-not $Https -and -not $bindAddress) {
-        $entry = Get-Content -LiteralPath '.env' | Where-Object { $_ -match '^HTTP_BIND=[0-9.]+$' } | Select-Object -First 1
-        if ($entry) { $bindAddress = ($entry -split '=', 2)[1] }
-    }
-    if ($Https -or -not $bindAddress -or $bindAddress -eq '0.0.0.0') { $bindAddress = '127.0.0.1' }
-    return "${scheme}://${bindAddress}:$port"
-}
-
-function Save-ComposeOutput([string[]]$Arguments, [string]$Destination) {
-    # PowerShell 5 redirects native stdout as text. Copy the underlying stream instead.
-    $info = [Diagnostics.ProcessStartInfo]::new()
-    $info.FileName = $docker
-    $info.Arguments = ($compose + $Arguments) -join ' '
-    $info.WorkingDirectory = $repository
-    $info.UseShellExecute = $false
-    $info.RedirectStandardOutput = $true
-    $file = [IO.File]::Open($Destination, [IO.FileMode]::CreateNew)
-    try {
-        $process = [Diagnostics.Process]::Start($info)
+function Find-Python311 {
+    $launcher = Find-Executable 'py.exe'
+    if ($launcher) {
         try {
-            $process.StandardOutput.BaseStream.CopyTo($file)
-            $process.WaitForExit()
-            if ($process.ExitCode -ne 0) { throw "Backup command failed with exit code $($process.ExitCode)." }
-        } finally { $process.Dispose() }
-    } finally { $file.Dispose() }
+            $null = & $launcher -3.11-64 -c $pythonCheck 2>$null
+            if ($LASTEXITCODE -eq 0) { return (& $launcher -3.11-64 -c 'import sys;print(sys.executable)') }
+        } catch {}
+    }
+    $candidates = @("$env:LOCALAPPDATA\Programs\Python\Python311\python.exe", (Find-Executable 'python.exe'))
+    foreach ($candidate in $candidates) {
+        if ($candidate -and $candidate -notlike '*\WindowsApps\*' -and (Test-Path -LiteralPath $candidate)) {
+            try {
+                $null = & $candidate -c $pythonCheck 2>$null
+                if ($LASTEXITCODE -eq 0) { return $candidate }
+            } catch {}
+        }
+    }
 }
 
-function Backup-Deployment {
-    $running = @(& $docker @compose ps --services --status running)
-    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect running services.' }
-    if ($running -notcontains 'mysql') { throw 'Start MySQL before creating a backup.' }
-    $writers = @($running | Where-Object { $_ -in @('nginx', 'api', 'worker', 'beat', 'maintenance') })
-    $name = "vietdub-$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
-    $directory = Join-Path $repository "backups\$name.partial"
-    $null = New-Item -ItemType Directory -Path $directory
-    try {
-        if ($writers) { Invoke-Compose (@('stop') + $writers) }
-        Save-ComposeOutput @('exec', '-T', 'mysql', 'sh', '/opt/vietdub/mysql-dump.sh') (Join-Path $directory 'database.sql')
-        Save-ComposeOutput @('run', '--rm', '--no-deps', '-T', '--entrypoint', 'tar', 'api', '-C', '/srv/vietdub/data', '-czf', '-', '.') (Join-Path $directory 'media.tar.gz')
-        Rename-Item -LiteralPath $directory -NewName $name
-        Write-Host "Database and media backup: backups\$name"
-    } finally {
-        if ($writers) { Invoke-Compose (@('start') + $writers) }
+function Select-TorchVariant {
+    if ($Cpu -and $Cuda) { throw 'Choose either -Cpu or -Cuda.' }
+    if ($Cpu) { return 'cpu' }
+    $smi = Find-Executable 'nvidia-smi.exe'
+    if ($smi) {
+        try {
+            $firstDriver = & $smi --query-gpu=driver_version --format=csv,noheader | Select-Object -First 1
+            if ($LASTEXITCODE -eq 0 -and $firstDriver -and [version]$firstDriver.Trim() -ge [version]'560.76') { return 'cu126' }
+        } catch {}
     }
+    if ($Cuda) { throw 'CUDA 12.6 requires an NVIDIA GPU with Windows driver 560.76 or newer.' }
+    return 'cpu'
+}
+
+function Install-Website {
+    $variant = Select-TorchVariant
+    $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($repository))
+    $minGiB = if ($variant -eq 'cu126') { 18 } else { 6 }
+    if ($drive.AvailableFreeSpace -lt ($minGiB * 1GB)) { throw "Installation needs at least $minGiB GiB free on the project drive." }
+    $python = Find-Python311
+    if (-not $python) {
+        Install-Package 'Python.Python.3.11'
+        $python = Find-Python311
+    }
+    if (-not $python) { throw 'Python 3.11 x64 is required.' }
+    Invoke-Checked $python @('--version')
+    if (-not (Test-Path -LiteralPath $venv)) { Invoke-Checked $python @('-m', 'venv', '.venv') }
+    Invoke-Checked $venv @('-c', $pythonCheck)
+
+    $ffmpeg = Require-Executable 'ffmpeg.exe' 'Gyan.FFmpeg'
+    $ffprobe = Require-Executable 'ffprobe.exe' 'Gyan.FFmpeg'
+    $null = Require-Executable 'ollama.exe' 'Ollama.Ollama'
+    $espeak = Require-Executable 'espeak-ng.exe' 'eSpeak-NG.eSpeak-NG'
+    if (-not $SkipBandit) { $null = Require-Executable 'git.exe' 'Git.Git' }
+    Invoke-Checked $ffmpeg @('-version')
+    Invoke-Checked $ffprobe @('-version')
+    Invoke-Checked $espeak @('--version')
+    $filters = & $ffmpeg -hide_banner -filters
+    if ($LASTEXITCODE -ne 0 -or -not ($filters -match '\bsubtitles\b') -or -not ($filters -match '\balimiter\b')) {
+        throw 'Install a full FFmpeg build with libass subtitles and alimiter.'
+    }
+    $encoders = & $ffmpeg -hide_banner -encoders
+    if ($LASTEXITCODE -ne 0 -or -not ($encoders -match '\blibx264\b')) { throw 'FFmpeg needs the libx264 encoder.' }
+
+    $pytorch = '2.8.0+' + $variant
+    Invoke-Checked $venv @('-m', 'pip', 'install', '--index-url', "https://download.pytorch.org/whl/$variant", "torch==$pytorch", "torchaudio==$pytorch")
+    Invoke-Checked $venv @('-m', 'pip', 'install', '-r', 'requirements.txt')
+    Invoke-Checked $venv @('-m', 'pip', 'check')
+    Invoke-Checked $venv @('-c', "import torch, torchaudio, ctranslate2; from backend.system import prepare_cuda_dlls, cuda_device_count; prepare_cuda_dlls(); print('PyTorch', torch.__version__, 'TorchAudio', torchaudio.__version__, 'CUDA', torch.version.cuda, 'GPU', torch.cuda.is_available(), 'CTranslate2 CUDA devices', cuda_device_count())")
+    if (-not (Test-Path -LiteralPath '.env')) {
+        Copy-Item -LiteralPath '.env.example' -Destination '.env'
+        Write-Host 'Created .env. Set the MySQL and admin credentials according to README.md.'
+    }
+    Invoke-Checked $venv @('-m', 'tools.desktop', 'check')
+    Write-Host 'Install checks passed. Run download_models.bat and start.bat.'
 }
 
 try {
-    $docker = Get-Command docker -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
-    if (-not $docker) { throw 'Install Docker Desktop with the WSL2 backend. See README.md.' }
-    $engine = & $docker info --format '{{.OSType}}'
-    if ($LASTEXITCODE -ne 0 -or $engine -ne 'linux') { throw 'Start Docker Desktop in Linux-container mode.' }
-    Invoke-Docker @('compose', 'version')
-
-    if ($Action -eq 'Install') { Initialize-Environment }
-    if (-not (Test-Path -LiteralPath '.env')) { throw 'Create .env with install.bat first.' }
-    Invoke-Compose @('config', '--quiet')
-
+    Update-ExecutablePath
+    if ($Action -ne 'Install' -and -not (Test-Path -LiteralPath $venv)) { throw 'Run install.bat first.' }
     switch ($Action) {
-        'Install' {
-            Invoke-Compose @('build')
-            if (-not $SkipModels) { Install-Models }
-            Write-Host 'Setup finished. Run start.bat with the same -Gpu and -Https options.'
+        'Install' { Install-Website }
+        'Models' {
+            $arguments = @('-m', 'tools.models_setup')
+            if ($Diarization) { $arguments += '--diarization' }
+            if ($Piper) { $arguments += '--piper' }
+            if ($SkipBandit) { $arguments += '--skip-bandit' }
+            if ($BanditFile) { $arguments += @('--bandit-file', $BanditFile) }
+            if ($BanditSHA256) { $arguments += @('--bandit-sha256', $BanditSHA256) }
+            Invoke-Checked $venv $arguments
         }
-        'Models' { Install-Models }
         'Start' {
-            Invoke-Compose @('up', '-d', '--wait')
-            $url = Get-SiteAddress
-            Write-Host $url
-            if (-not $NoBrowser) { Start-Process $url }
+            $arguments = @('-m', 'tools.desktop', 'start')
+            if ($NoBrowser) { $arguments += '--no-browser' }
+            Invoke-Checked $venv $arguments
         }
-        'Stop' { Invoke-Compose @('stop') }
+        'Stop' { Invoke-Checked $venv @('-m', 'tools.desktop', 'stop') }
         'Update' {
-            Invoke-Compose @('pull', 'mysql', 'redis', 'ollama', 'nginx')
-            Invoke-Compose @('build', '--pull')
-            Invoke-Compose @('up', '-d', '--wait')
+            $live = & $venv -c 'from tools.desktop import current_instance; print(bool(current_instance()))'
+            if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the managed instance.' }
+            Invoke-Checked $venv @('-m', 'tools.desktop', 'stop')
+            Install-Website
+            if ($live -eq 'True') { Invoke-Checked $venv @('-m', 'tools.desktop', 'start', '--no-browser') }
         }
-        'Backup' { Backup-Deployment }
+        'Backup' { Invoke-Checked $venv @('-m', 'tools.desktop', 'backup') }
     }
 } catch {
     Write-Error $_ -ErrorAction Continue

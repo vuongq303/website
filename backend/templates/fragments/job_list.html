@@ -1,0 +1,32 @@
+{% from 'macros.html' import icon, state, stamp %}
+{% set view = view|default('projects') %}
+{% set listing = jobs[:5] if view == 'dashboard' else ((jobs|selectattr('state','in',('queued','running','paused'))|list) if view == 'queue' else ((jobs|selectattr('files.output')|list) if view == 'exports' else jobs)) %}
+<div id="job-list" hx-get="/fragments/jobs?view={{ view }}" hx-trigger="jobs-changed from:body" hx-swap="outerHTML">
+  {% if listing %}
+    <ul class="jobs-list">
+      {% for job in listing %}
+        <li class="job-line">
+          <a href="/projects/{{ job.id }}">
+            <span class="recent-icon">{{ icon('film',18) }}</span>
+            <span class="recent-name"><strong title="{{ job.name }}">{{ job.name }}</strong><small>{{ stamp(job.created_at) }}{% if job.queue_position %} · Hàng đợi {{ job.queue_position }}{% endif %}</small></span>
+            {{ state(job.state) }}{{ icon('chevron') }}
+          </a>
+          {% if view == 'exports' %}
+            <div class="job-downloads">
+              {% for key, label in [('output','Video'),('srt','SRT'),('vtt','VTT'),('ass','ASS')] %}
+                {% if job.files[key] %}<a class="button quiet compact" href="{{ job.files[key] }}?download=1">{{ icon('download',15) }} {{ label }}</a>{% endif %}
+              {% endfor %}
+            </div>
+          {% elif view == 'queue' %}
+            <progress aria-label="Tiến độ {{ job.name }}" value="{{ job.progress or 0 }}" max="100"></progress>
+          {% endif %}
+        </li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <div class="empty-jobs">
+      <span class="empty-icon">{{ icon('folder',24) }}</span>
+      <div><strong>{{ {'exports':'Chưa có tệp đã xuất','queue':'Hàng đợi đang trống'}.get(view,'Chưa có tác vụ nào') }}</strong><p>{{ {'exports':'Video và phụ đề tải xuống xuất hiện ở đây sau khi xử lý.','queue':'Tác vụ đang chờ và đang xử lý xuất hiện ở đây.'}.get(view,'Video bạn tải lên sẽ xuất hiện tại đây.') }}</p></div>
+    </div>
+  {% endif %}
+</div>

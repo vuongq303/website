@@ -17,18 +17,23 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Form, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pymysql import MySQLError
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
-from . import uploads
+from . import model_settings, uploads
 from .auth import AccountExists, Auth, InvalidAccount, SESSION_COOKIE, SESSION_MAX_AGE
+from .runtime_logs import configure_log, recent_system_logs
 from .store import Store
 from .system import (
-    ORIGINALS, OUTPUT, WORK, check_storage, ensure_storage, health, resource_status,
+    ORIGINALS, OUTPUT, ROOT, WORK, check_storage, ensure_storage, health, resource_status,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -37,7 +42,7 @@ AUTH = Auth(STORE)
 STEM_FILES = {key: f"{key}.wav" for key in ("dialogue", "music", "effects", "translated", "mixed")}
 SUBTITLE_FILES = {key: f"subtitles.{key}" for key in ("srt", "vtt", "ass")}
 SESSION_SECURE = os.getenv("SESSION_SECURE", "false").lower() in {"1", "true", "yes"}
-DEFAULT_ORIGINS = "http://127.0.0.1:8765,http://localhost:8765"
+DEFAULT_ORIGINS = "http://127.0.0.1:8000,http://localhost:8000"
 
 
 def parse_origin(value: str) -> str | None:
@@ -128,8 +133,15 @@ async def expire_uploads():
 @asynccontextmanager
 async def lifespan(_app):
     ensure_storage()
-    await run_in_threadpool(STORE.initialize)
-    await run_in_threadpool(AUTH.bootstrap_admin)
+    configure_log("web")
+    try:
+        await run_in_threadpool(STORE.initialize)
+        await run_in_threadpool(AUTH.bootstrap_admin)
+    except (MySQLError, SQLAlchemyError) as exc:
+        raise RuntimeError(
+            "Không thể mở cơ sở dữ liệu MySQL. Kiểm tra dịch vụ MySQL, cấu hình .env, "
+            "quyền của tài khoản và database/schema.sql."
+        ) from exc
     cleaner = asyncio.create_task(expire_uploads())
     try:
         yield
@@ -140,18 +152,20 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="AI Video Translator", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.mount("/static", StaticFiles(directory=ROOT / "backend" / "static", check_dir=False), name="static")
+templates = Jinja2Templates(directory=ROOT / "backend" / "templates")
 
 
 @app.middleware("http")
 async def protect_requests(request: Request, call_next):
-    # Host routing and TLS terminate at Nginx. Only configured browser origins
-    # may write; an origin must also match the request's public Host header.
+    host = request.headers.get("host", "")
+    candidates = {parse_origin(f"{scheme}://{host}") for scheme in ("http", "https")}
+    if not PUBLIC_ORIGINS.intersection(candidates):
+        return JSONResponse({"detail": "Địa chỉ máy chủ chưa được cấu hình."}, status_code=403)
     origin = request.headers.get("origin")
     fetch_site = request.headers.get("sec-fetch-site")
     if origin is not None:
         normalized = parse_origin(origin)
-        host = request.headers.get("host", "")
-        candidates = {parse_origin(f"{scheme}://{host}") for scheme in ("http", "https")}
         if not normalized or normalized not in PUBLIC_ORIGINS or normalized not in candidates:
             return JSONResponse({"detail": "Nguồn truy cập chưa được cấu hình."}, status_code=403)
     if fetch_site == "cross-site" or (
@@ -159,8 +173,15 @@ async def protect_requests(request: Request, call_next):
     ):
         return JSONResponse({"detail": "Truy cập từ trang khác bị từ chối."}, status_code=403)
     response = await call_next(request)
-    response.headers["Cache-Control"] = "private, no-store"
+    if not request.url.path.startswith("/static/"):
+        response.headers.setdefault("Cache-Control", "private, no-store")
     response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    )
     return response
 
 
@@ -171,9 +192,13 @@ async def invalid_request(_request, exc):
     return JSONResponse(status_code=422, content={"detail": errors})
 
 
-def require_user(request: Request):
+def current_account(request: Request):
     token = request.cookies.get(SESSION_COOKIE)
-    user = AUTH.authenticate(token) if token else None
+    return AUTH.authenticate(token) if token else None
+
+
+def require_user(request: Request):
+    user = current_account(request)
     if not user:
         raise HTTPException(401, "Phiên đăng nhập đã hết hạn. Hãy đăng nhập lại.")
     return user
@@ -201,19 +226,22 @@ def ready():
     return {"status": "ok"}
 
 
-@app.post("/api/auth/register", status_code=201)
-def register(body: Credentials, response: Response):
-    password = body.password.get_secret_value()
+def register_account(email, password):
     try:
-        AUTH.register(body.email, password)
+        AUTH.register(email, password)
     except InvalidAccount as exc:
         raise HTTPException(422, str(exc)) from exc
     except AccountExists as exc:
         raise HTTPException(409, "Email đã được đăng ký.") from exc
-    authenticated = AUTH.login(body.email, password)
+    authenticated = AUTH.login(email, password)
     if authenticated is None:
         raise HTTPException(503, "Tài khoản đã tạo. Vui lòng đăng nhập lại.")
-    user, token = authenticated
+    return authenticated
+
+
+@app.post("/api/auth/register", status_code=201)
+def register(body: Credentials, response: Response):
+    user, token = register_account(body.email, body.password.get_secret_value())
     set_session(response, token)
     return user
 
@@ -273,7 +301,8 @@ def safe_log(message):
         return message
     # FFmpeg/model diagnostics are useful in the UI; private paths and deploy
     # credentials belong only in server logs.
-    for variable in ("DATABASE_URL", "CELERY_BROKER_URL", "ADMIN_PASSWORD", "HF_TOKEN", "VIDEO_TRANSLATOR_DATA"):
+    for variable in ("DATABASE_URL", "MYSQL_PASSWORD", "ADMIN_PASSWORD", "HF_TOKEN",
+                     "VIDEO_TRANSLATOR_DATA", "VIDEO_TRANSLATOR_MODELS"):
         if value := os.getenv(variable):
             message = message.replace(value, "[ẩn]")
     return re.sub(r"(?i)\b(https?://[^\s?]+)\?[^\s]+", r"\1?[ẩn]", message)
@@ -283,6 +312,7 @@ def public_job(job, queue_position=None):
     keys = ("id", "name", "state", "stage", "progress", "processed_seconds", "message", "error",
             "options", "metadata", "created_at", "updated_at", "result")
     result = {key: job.get(key) for key in keys}
+    result["options"] = {key: value for key, value in (result["options"] or {}).items() if not key.startswith("_")}
     result["message"] = safe_log(result["message"])
     result["error"] = safe_log(result["error"])
     result["pending_action"] = job.get("control")
@@ -337,30 +367,13 @@ def owner_job(job_id, user):
     return public_job(job, queue.get(job_id))
 
 
-def kick():
-    from .worker import kick_pending
-
-    kick_pending()
-
-
 @lru_cache(maxsize=1)
 def worker_snapshots(_interval):
-    from .worker import celery_app
-
-    workers = []
-    try:
-        replies = celery_app.control.broadcast("video_resources", reply=True, timeout=1.2)
-    except Exception as exc:
-        LOGGER.warning("Worker stats unavailable: %s", type(exc).__name__)
-        return workers
-    for reply in replies:
-        for name, stats in reply.items():
-            if not isinstance(stats, dict) or "error" in stats:
-                continue
-            workers.append({"name": name, "status": "online", "active": stats.get("active"),
-                            "concurrency": stats.get("concurrency"), "queues": stats.get("queues", []),
-                            "resources": stats.get("resources", stats)})
-    return workers
+    return [
+        {**worker, "active": int(worker["state"] == "running"),
+         "concurrency": (worker.get("resources") or {}).get("server_slots", 1)}
+        for worker in STORE.list_workers()
+    ]
 
 
 def active_workers():
@@ -376,17 +389,7 @@ def get_health(_user: CurrentUser):
         status["ollama"] = {key: value for key, value in status["ollama"].items()
                             if key in {"available", "installed", "model"}}
     workers = active_workers()
-    status["workers_online"] = len(workers)
-    for worker in workers:
-        if worker["queues"] and "video" not in worker["queues"]:
-            continue
-        resources = worker["resources"]
-        gpu = resources.get("gpu", {})
-        if gpu.get("available"):
-            status["gpu"] = {**gpu, "devices": [item["name"] for item in gpu.get("devices", [])]}
-        models = resources.get("models", {})
-        for key in ("separation", "diarization"):
-            status[key] = status[key] or bool(models.get(key, {}).get("installed"))
+    status["workers_online"] = sum(worker.get("status") == "online" for worker in workers)
     return status
 
 
@@ -394,19 +397,17 @@ def get_health(_user: CurrentUser):
 def get_voices(_user: CurrentUser):
     from .ai import VietnameseTTS
 
-    return {"voices": VietnameseTTS().voices(check_runtime=False)}
+    return {"voices": VietnameseTTS().voices()}
 
 
 @app.post("/api/voices/preview", status_code=202)
 def preview_voice(body: VoicePreview, user: CurrentUser):
-    from .worker import request_voice_preview
-
     preview_id = uuid4().hex
     directory = WORK / "previews" / preview_id
     directory.mkdir(parents=True, exist_ok=False)
     (directory / "owner").write_text(str(user["id"]), encoding="ascii")
     try:
-        request_voice_preview(preview_id, body.text, body.voice, body.rate, body.pitch)
+        STORE.enqueue_preview(preview_id, body.text, body.voice, body.rate, body.pitch, owner_id=user["id"])
     except Exception as exc:
         LOGGER.warning("Could not dispatch preview: %s", type(exc).__name__)
         (directory / "owner").unlink(missing_ok=True)
@@ -415,32 +416,33 @@ def preview_voice(body: VoicePreview, user: CurrentUser):
     return {"id": preview_id, "status": "queued"}
 
 
-def preview_dir(preview_id, user):
+def owned_preview(preview_id, user):
     uploads.validate_id(preview_id, "Không tìm thấy bản nghe thử.")
     directory = WORK / "previews" / preview_id
-    try:
-        if (directory / "owner").read_text(encoding="ascii") == str(user["id"]):
-            return directory
-    except (FileNotFoundError, UnicodeError):
-        pass
-    raise HTTPException(404, "Không tìm thấy bản nghe thử.")
+    preview = STORE.get_preview(preview_id, owner_id=user["id"])
+    if preview is None:
+        raise HTTPException(404, "Không tìm thấy bản nghe thử.")
+    return preview, directory
 
 
 @app.get("/api/voices/preview/{preview_id}")
 def preview_status(preview_id: str, user: CurrentUser):
-    directory = preview_dir(preview_id, user)
+    preview, directory = owned_preview(preview_id, user)
     if (directory / "preview.wav").is_file():
         return {"status": "ready", "url": f"/api/voices/preview/{preview_id}/audio"}
     error_path = directory / "error.json"
     if error_path.is_file():
         error = json.loads(error_path.read_text(encoding="utf-8"))
         return {"status": "failed", "error": safe_log(error.get("error"))}
+    if preview["state"] in {"failed", "expired"}:
+        return {"status": "failed", "error": safe_log(preview.get("error")) or "Bản nghe thử không còn sẵn sàng."}
     return {"status": "queued"}
 
 
 @app.get("/api/voices/preview/{preview_id}/audio")
 def preview_audio(preview_id: str, user: CurrentUser):
-    path = preview_dir(preview_id, user) / "preview.wav"
+    _, directory = owned_preview(preview_id, user)
+    path = directory / "preview.wav"
     if not path.is_file():
         raise HTTPException(404, "Bản nghe thử chưa sẵn sàng.")
     return FileResponse(path, media_type="audio/wav")
@@ -464,11 +466,10 @@ async def upload_part(upload_id: str, request: Request, user: CurrentUser):
 
 
 @app.post("/api/uploads/{upload_id}/complete")
-def upload_complete(upload_id: str, user: CurrentUser, background: BackgroundTasks):
+def upload_complete(upload_id: str, user: CurrentUser):
     job = uploads.complete(STORE, user["id"], upload_id)
     if job is None:
         raise HTTPException(404, "Không tìm thấy tác vụ.")
-    background.add_task(kick)
     return public_job(job)
 
 
@@ -579,41 +580,40 @@ def locked_job(row):
 
 
 @app.post("/api/jobs/{job_id}/start")
-def start_job(job_id: str, body: StartOptions, user: CurrentUser, background: BackgroundTasks):
+def start_job(job_id: str, body: StartOptions, user: CurrentUser):
     uploads.validate_id(job_id, "Không tìm thấy tác vụ.")
     with STORE.lock_job(job_id, user["id"]) as (conn, row):
         job = locked_job(row)
         if job["state"] != "draft":
             raise HTTPException(409, "Chỉ có thể bắt đầu sau khi video đã được phân tích.")
         options = body.model_dump()
+        options["_models"] = model_settings.snapshot()
         validate_tracks(job, options)
         validate_processing(job)
         enqueue_locked(conn, job, "extract", options=options, reset=True)
-    background.add_task(kick)
     return owner_job(job_id, user)
 
 
 @app.post("/api/jobs/{job_id}/render")
-def render_job(job_id: str, body: RenderOptions, user: CurrentUser, background: BackgroundTasks):
+def render_job(job_id: str, body: RenderOptions, user: CurrentUser):
     uploads.validate_id(job_id, "Không tìm thấy tác vụ.")
     with STORE.lock_job(job_id, user["id"]) as (conn, row):
         job = locked_job(row)
         if job["state"] not in {"review", "completed"}:
             raise HTTPException(409, "Chỉ xuất video sau khi đã tạo bản dịch.")
-        if not (WORK / job_id / "timeline.json").is_file():
+        if not (WORK / job_id / "timeline.json").is_file() and STORE.load_timeline(
+            job_id, owner_id=user["id"], db=conn,
+        ) is None:
             raise HTTPException(409, "Không tìm thấy bản dịch đã lưu.")
         options = {**job["options"], **body.model_dump(exclude_unset=True), "render": True}
         validate_processing(job)
         enqueue_locked(conn, job, "synthesize", options=options)
-    background.add_task(kick)
     return owner_job(job_id, user)
 
 
 @app.post("/api/jobs/{job_id}/{action}")
-def control_job(job_id: str, action: Literal["pause", "resume", "cancel", "retry"], user: CurrentUser,
-                background: BackgroundTasks):
+def control_job(job_id: str, action: Literal["pause", "resume", "cancel", "retry"], user: CurrentUser):
     uploads.validate_id(job_id, "Không tìm thấy tác vụ.")
-    requeued = False
     changes = {}
     with STORE.lock_job(job_id, user["id"]) as (conn, row):
         job = locked_job(row)
@@ -623,7 +623,6 @@ def control_job(job_id: str, action: Literal["pause", "resume", "cancel", "retry
             message = "Đã khôi phục video để chỉnh thiết lập."
         elif (action == "resume" and state == "paused") or (action == "retry" and state in {"failed", "cancelled"}):
             enqueue_locked(conn, job, job["stage"] or "probe")
-            requeued = True
         elif action == "pause" and state == "queued":
             changes = {"state": "paused"}
             message = "Đã tạm dừng tác vụ trong hàng đợi."
@@ -638,8 +637,6 @@ def control_job(job_id: str, action: Literal["pause", "resume", "cancel", "retry
             raise HTTPException(409, "Lệnh không phù hợp với trạng thái hiện tại.")
         if changes:
             STORE.update_locked(conn, job, (state,), log=message, message=message, **changes)
-    if requeued:
-        background.add_task(kick)
     return owner_job(job_id, user)
 
 
@@ -654,7 +651,7 @@ def load_timeline(job_id):
 @app.get("/api/jobs/{job_id}/timeline")
 def get_timeline(job_id: str, user: CurrentUser):
     require_job(job_id, user)
-    return load_timeline(job_id)[1]
+    return STORE.load_timeline(job_id, owner_id=user["id"]) or load_timeline(job_id)[1]
 
 
 def validate_timeline(segments, duration):
@@ -706,7 +703,10 @@ def update_timeline(job_id: str, body: TimelineEdit, user: CurrentUser):
         job = locked_job(row)
         if job["state"] not in {"review", "completed"}:
             raise HTTPException(409, "Chỉ chỉnh bản dịch khi tác vụ đang chờ duyệt hoặc đã hoàn tất.")
-        path, timeline = load_timeline(job_id)
+        timeline = STORE.load_timeline(job_id, owner_id=user["id"], db=conn)
+        path = WORK / job_id / "timeline.json"
+        if timeline is None:
+            path, timeline = load_timeline(job_id)
         validate_timeline(body.segments, job["metadata"]["duration"])
         timeline["segments"] = sorted(body.segments, key=lambda segment: segment["start"])
         if body.speakers is not None:
@@ -716,6 +716,8 @@ def update_timeline(job_id: str, body: TimelineEdit, user: CurrentUser):
             payload = json.dumps(timeline, ensure_ascii=False, allow_nan=False)
         except ValueError as exc:
             raise HTTPException(422, "Timeline chứa giá trị không hợp lệ.") from exc
+        STORE.save_timeline(job_id, timeline, db=conn)
+        path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".editing")
         try:
             temporary.write_text(payload, encoding="utf-8")
@@ -745,16 +747,174 @@ def admin_resources(_admin: Admin):
     jobs = STORE.list(states=("queued", "running"))
     queue = positions(jobs)
     workers = active_workers()
-    for worker in workers:
-        if worker["queues"] and "video" not in worker["queues"]:
-            continue
-        worker_resources = worker["resources"]
-        if worker_resources.get("gpu", {}).get("device_count", 0) > result["gpu"].get("device_count", 0):
-            result["gpu"] = worker_resources["gpu"]
-        for name, model in worker_resources.get("models", {}).items():
-            if name not in result["models"] or model.get("installed"):
-                result["models"][name] = model
     result["workers"] = workers
     result["running"] = [public_job(job) for job in jobs if job["state"] == "running"]
     result["queued"] = [public_job(job, queue.get(job["id"])) for job in jobs if job["state"] == "queued"]
     return result
+
+
+# HTML pages and HTMX partial responses share the authenticated API helpers.
+
+def html(request, template, *, user=None, status_code=200, **context):
+    return templates.TemplateResponse(
+        request, template, context={"user": user, **context}, status_code=status_code,
+    )
+
+
+def page_user(request, *, admin=False):
+    user = current_account(request)
+    if not user:
+        if request.headers.get("hx-request") == "true":
+            raise HTTPException(401, "Phiên đã hết hạn.", headers={"HX-Redirect": "/login"})
+        raise HTTPException(303, headers={"Location": "/login"})
+    if admin and user["role"] != "admin":
+        raise HTTPException(303, headers={"Location": "/system"})
+    return user
+
+
+@app.get("/login")
+@app.get("/register")
+def auth_page(request: Request):
+    if current_account(request):
+        return RedirectResponse("/", status_code=303)
+    return html(request, "auth.html", register=request.url.path == "/register", error=None, email="")
+
+
+@app.post("/login")
+@app.post("/register")
+def auth_form(request: Request, email: Annotated[str, Form(max_length=254)],
+              password: Annotated[str, Form(max_length=256)]):
+    registering = request.url.path == "/register"
+    try:
+        authenticated = register_account(email, password) if registering else AUTH.login(email, password)
+    except HTTPException as exc:
+        return html(request, "auth.html", register=registering, error=exc.detail, email=email,
+                    status_code=exc.status_code)
+    if authenticated is None:
+        return html(request, "auth.html", register=registering, error="Email hoặc mật khẩu không đúng.",
+                    email=email, status_code=401)
+    _, token = authenticated
+    response = RedirectResponse("/", status_code=303)
+    set_session(response, token)
+    return response
+
+
+@app.post("/logout")
+def logout_form(request: Request):
+    response = RedirectResponse("/login", status_code=303)
+    logout(request, response)
+    return response
+
+
+@app.get("/")
+def dashboard_page(request: Request):
+    user = page_user(request)
+    return html(request, "dashboard.html", user=user, **owner_jobs(user))
+
+
+@app.get("/upload")
+def upload_page(request: Request):
+    return html(request, "upload.html", user=page_user(request))
+
+
+@app.get("/projects")
+@app.get("/queue")
+@app.get("/exports")
+def jobs_page(request: Request):
+    user = page_user(request)
+    view = request.url.path[1:]
+    return html(request, f"{view}.html", user=user, view=view, **owner_jobs(user))
+
+
+@app.get("/fragments/jobs")
+def jobs_fragment(request: Request, view: Literal["dashboard", "projects", "queue", "exports"] = "projects"):
+    user = page_user(request)
+    return html(request, "fragments/job_list.html", user=user, view=view, **owner_jobs(user))
+
+
+def project_context(job_id, user):
+    job = owner_job(job_id, user)
+    timeline = None
+    if job["state"] in {"review", "completed"}:
+        try:
+            timeline = get_timeline(job_id, user)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+    return {"user": user, "job": job, "timeline": timeline,
+            "health": get_health(user), **get_voices(user)}
+
+
+@app.get("/projects/{job_id}")
+def project_page(job_id: str, request: Request):
+    return html(request, "project.html", section=None, **project_context(job_id, page_user(request)))
+
+
+@app.get("/projects/{job_id}/status")
+def project_status_fragment(job_id: str, request: Request):
+    user = page_user(request)
+    return html(request, "fragments/project_status.html", user=user, job=owner_job(job_id, user))
+
+
+ProjectSection = Literal["timeline", "speakers", "voices", "audio", "preview"]
+
+
+@app.get("/projects/{job_id}/workspace")
+def project_workspace(job_id: str, request: Request, section: ProjectSection | None = None):
+    return html(request, "fragments/project_workspace.html", section=section,
+                **project_context(job_id, page_user(request)))
+
+
+@app.get("/projects/{job_id}/{section}")
+def project_section(job_id: str, section: ProjectSection, request: Request):
+    return html(request, "project.html", section=section, **project_context(job_id, page_user(request)))
+
+
+@app.get("/system")
+@app.get("/settings")
+def system_page(request: Request):
+    user = page_user(request)
+    return html(request, f"{request.url.path[1:]}.html", user=user, health=get_health(user))
+
+
+@app.get("/admin")
+def admin_page(request: Request):
+    user = page_user(request, admin=True)
+    return html(request, "admin.html", user=user, resources=admin_resources(user))
+
+
+@app.get("/fragments/admin")
+def admin_fragment(request: Request):
+    user = page_user(request, admin=True)
+    return html(request, "fragments/admin.html", user=user, resources=admin_resources(user))
+
+
+@app.get("/admin/models")
+def model_page(request: Request, saved: bool = False):
+    user = page_user(request, admin=True)
+    return html(request, "models.html", user=user, resources=admin_resources(user),
+                model_settings=model_settings.get_settings(), saved=saved, error=None)
+
+
+@app.post("/admin/models")
+def model_form(request: Request, whisper_model: Annotated[str, Form(max_length=64)] = "",
+               ollama_model: Annotated[str, Form(max_length=120)] = ""):
+    user = page_user(request, admin=True)
+    try:
+        model_settings.save(whisper_model, ollama_model)
+    except ValueError as exc:
+        return html(request, "models.html", user=user, resources=admin_resources(user),
+                    model_settings={"whisper_model": whisper_model, "ollama_model": ollama_model},
+                    saved=False, error=str(exc), status_code=422)
+    return RedirectResponse("/admin/models?saved=true", status_code=303)
+
+
+@app.get("/logs")
+def logs_page(request: Request):
+    user = page_user(request)
+    latest = STORE.list(owner_id=user["id"], limit=15)
+    jobs = [owner_job(job["id"], user) for job in latest]
+    system_logs = []
+    if user["role"] == "admin":
+        system_logs = [safe_log(line) for line in recent_system_logs()]
+    return html(request, "logs.html", user=user, jobs=jobs, system_logs=system_logs)

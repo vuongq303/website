@@ -11,13 +11,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import wave
 from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
-from .system import MODELS, ROOT, ollama_opener, ollama_url
+from .system import (
+    CREATE_NO_WINDOW, FFMPEG, MODELS, cuda_device_count, executable, model_reference,
+    ollama_opener, ollama_url, prepare_cuda_dlls, resolve_local_path, stop_subprocess,
+)
 
 
 class AIError(RuntimeError):
@@ -29,33 +33,38 @@ class _RetryOnCPU(AIError):
 
 
 Progress = Callable[[float], None]
+Check = Callable[[], None]
 
 
-def _cuda_available() -> bool:
-    try:
-        import ctranslate2
-
-        return bool(ctranslate2.get_supported_compute_types("cuda"))
-    except (ImportError, OSError, RuntimeError, ValueError):
-        return False
+def _free_torch_cache() -> None:
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_initialized():
+        try:
+            torch.cuda.empty_cache()
+        except (OSError, RuntimeError):
+            pass
 
 
 class Transcriber:
     def __init__(self, model: str | None = None, device: str | None = None):
-        self.model_name = model or os.getenv("WHISPER_MODEL", "small")
+        self.model_name = model or model_reference("WHISPER_MODEL", "small")
         self.requested_device = device or os.getenv("WHISPER_DEVICE", "auto")
         if self.requested_device not in {"auto", "cpu", "cuda"}:
             raise AIError("Thiết bị Whisper phải là auto, cpu hoặc cuda.")
         self.device: str | None = None
         self._whisper = None
         self._speaker_pipeline = None
+        self._speaker_device = "cpu"
 
     def _load_whisper(self, device: str):
+        prepare_cuda_dlls()
         try:
             from faster_whisper import WhisperModel
         except (ImportError, OSError) as error:
             raise AIError("Hãy cài faster-whisper trong môi trường Python của ứng dụng.") from error
 
+        if Path(self.model_name).is_absolute() and not Path(self.model_name).is_dir():
+            raise AIError("Thiếu mô hình Faster-Whisper cục bộ. Hãy chạy download_models.bat.")
         try:
             self._whisper = WhisperModel(
                 self.model_name,
@@ -98,7 +107,7 @@ class Transcriber:
         if self._whisper is None:
             device = self.requested_device
             if device == "auto":
-                device = "cuda" if _cuda_available() else "cpu"
+                device = "cuda" if cuda_device_count() else "cpu"
             self._load_whisper(device)
 
         if progress:
@@ -139,6 +148,7 @@ class Transcriber:
             return []
         if progress:
             progress(0.0)
+        prepare_cuda_dlls()
         try:
             import torch
             from faster_whisper.audio import decode_audio
@@ -147,7 +157,7 @@ class Transcriber:
         except (ImportError, OSError) as error:
             raise AIError("Hãy cài gói tùy chọn pyannote.audio 4.x và PyTorch để phân biệt người nói.") from error
 
-        model = os.getenv("PYANNOTE_MODEL", "pyannote/speaker-diarization-community-1")
+        model = model_reference("PYANNOTE_MODEL", "pyannote/speaker-diarization-community-1")
         if self._speaker_pipeline is None:
             try:
                 set_telemetry_metrics(False)
@@ -162,7 +172,14 @@ class Transcriber:
                 if self.requested_device == "auto" and self.device != "cpu":
                     use_cuda = torch.cuda.is_available()
                 if use_cuda:
-                    self._speaker_pipeline.to(torch.device("cuda"))
+                    try:
+                        self._speaker_pipeline.to(torch.device("cuda"))
+                        self._speaker_device = "cuda"
+                    except Exception as error:
+                        if self.requested_device != "auto" or not self._is_cuda_error(error):
+                            raise
+                        self._speaker_pipeline.to(torch.device("cpu"))
+                        _free_torch_cache()
             except Exception as error:
                 self._speaker_pipeline = None
                 raise AIError(
@@ -174,7 +191,16 @@ class Transcriber:
             # Decode through PyAV so TorchCodec's platform-specific FFmpeg setup is not required.
             signal = decode_audio(str(path), sampling_rate=16000)
             waveform = torch.from_numpy(signal).unsqueeze(0)
-            output = self._speaker_pipeline({"waveform": waveform, "sample_rate": 16000})
+            inputs = {"waveform": waveform, "sample_rate": 16000}
+            try:
+                output = self._speaker_pipeline(inputs)
+            except Exception as error:
+                if self.requested_device != "auto" or self._speaker_device != "cuda" or not self._is_cuda_error(error):
+                    raise
+                self._speaker_pipeline.to(torch.device("cpu"))
+                self._speaker_device = "cpu"
+                _free_torch_cache()
+                output = self._speaker_pipeline(inputs)
             annotation = output.exclusive_speaker_diarization
             turns = sorted(
                 (float(turn.start), float(turn.end), label)
@@ -205,9 +231,8 @@ class Transcriber:
         self._whisper = None
         self._speaker_pipeline = None
         self.device = None
-        torch = sys.modules.get("torch")
-        if torch is not None and torch.cuda.is_initialized():
-            torch.cuda.empty_cache()
+        self._speaker_device = "cpu"
+        _free_torch_cache()
 
 
 class OllamaClient:
@@ -290,28 +315,35 @@ _ESPEAK_VOICES = (
 class VietnameseTTS:
     def __init__(self, voice_dir: str | Path | None = None):
         directory = voice_dir or os.getenv("PIPER_VOICE_DIR") or MODELS / "piper"
-        self.voice_dir = Path(directory).expanduser()
-        if not self.voice_dir.is_absolute():
-            self.voice_dir = ROOT / self.voice_dir
+        self.voice_dir = resolve_local_path(directory)
         self._piper_models = {}
 
-    def _piper_installed(self, voice: str, *, check_runtime: bool = True) -> bool:
+    def _piper_installed(self, voice: str) -> bool:
         return (
             (self.voice_dir / f"{voice}.onnx").is_file()
             and (self.voice_dir / f"{voice}.onnx.json").is_file()
-            and (not check_runtime or importlib.util.find_spec("piper_tts") is not None)
+            and importlib.util.find_spec("piper_tts") is not None
         )
 
     @staticmethod
     def _espeak_binary() -> str | None:
-        return shutil.which(os.getenv("ESPEAK_NG", "espeak-ng"))
+        configured = executable("ESPEAK_NG", "espeak-ng")
+        command = shutil.which(configured)
+        if command or os.name != "nt" or configured.lower() not in {"espeak-ng", "espeak-ng.exe"}:
+            return command
+        for parent in ("ProgramFiles", "ProgramFiles(x86)"):
+            if base := os.getenv(parent):
+                candidate = Path(base) / "eSpeak NG" / "espeak-ng.exe"
+                if candidate.is_file():
+                    return str(candidate)
+        return None
 
-    def voices(self, *, check_runtime: bool = True) -> list[dict]:
+    def voices(self) -> list[dict]:
         espeak_available = self._espeak_binary() is not None
         piper_voices = [
             {
                 "id": voice, "name": name, "gender": gender, "region": region,
-                "engine": "piper", "available": self._piper_installed(voice, check_runtime=check_runtime),
+                "engine": "piper", "available": self._piper_installed(voice),
             }
             for voice, name, gender, region in _PIPER_VOICES
         ]
@@ -332,11 +364,14 @@ class VietnameseTTS:
         *,
         rate: float = 1.0,
         pitch: float = 0.0,
+        check: Check | None = None,
     ) -> None:
         if not text.strip():
             raise AIError("Cần có văn bản để tạo giọng nói.")
         if not 0.5 <= rate <= 2.0 or not -12.0 <= pitch <= 12.0:
             raise AIError("Tốc độ từ 0,5 đến 2 lần và cao độ từ -12 đến 12 bán cung.")
+        if check:
+            check()
         target = Path(output_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=target.parent) as directory:
@@ -347,7 +382,9 @@ class VietnameseTTS:
                 espeak_voice = next((preset[4] for preset in _ESPEAK_VOICES if preset[0] == voice), None)
                 if espeak_voice is None:
                     raise AIError(f"Giọng tiếng Việt không hợp lệ: {voice}.")
-                self._synthesize_espeak(text, espeak_voice, original, rate)
+                self._synthesize_espeak(text, espeak_voice, original, rate, check)
+            if check:
+                check()
 
             try:
                 with wave.open(str(original), "rb") as audio:
@@ -359,8 +396,10 @@ class VietnameseTTS:
 
             if not math.isclose(pitch, 0.0, abs_tol=0.0001):
                 shifted = Path(directory) / "shifted.wav"
-                self._shift_pitch(original, shifted, sample_rate, pitch)
+                self._shift_pitch(original, shifted, sample_rate, pitch, check)
                 original = shifted
+            if check:
+                check()
             original.replace(target)
 
     def _synthesize_piper(self, text: str, voice: str, output: Path, rate: float) -> None:
@@ -377,28 +416,53 @@ class VietnameseTTS:
         except Exception as error:
             raise AIError(f"Piper không thể tạo giọng {voice}: {error}") from error
 
-    def _synthesize_espeak(self, text: str, voice: str, output: Path, rate: float) -> None:
+    def _synthesize_espeak(self, text: str, voice: str, output: Path, rate: float, check: Check | None) -> None:
         binary = self._espeak_binary()
         if not binary:
             raise AIError("Hãy cài eSpeak NG hoặc chọn giọng Piper đã tải xuống.")
         command = [binary, "-b", "1", "-v", voice, "-s", str(round(175 * rate)), "-w", str(output), "--stdin"]
-        self._run(command, "eSpeak NG", input_bytes=text.encode("utf-8"))
+        self._run(command, "eSpeak NG", check=check, input_bytes=text.encode("utf-8"))
 
-    def _shift_pitch(self, source: Path, output: Path, sample_rate: int, pitch: float) -> None:
+    def _shift_pitch(self, source: Path, output: Path, sample_rate: int, pitch: float, check: Check | None) -> None:
         tuned_rate = round(sample_rate * 2 ** (pitch / 12))
         filters = f"asetrate={tuned_rate},aresample={sample_rate},atempo={sample_rate / tuned_rate:.8f}"
-        ffmpeg = os.getenv("FFMPEG_PATH", "ffmpeg")
         command = [
-            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(source), "-af", filters, str(output)
+            FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(source), "-af", filters, str(output)
         ]
-        self._run(command, "FFmpeg")
+        self._run(command, "FFmpeg", check=check)
 
     @staticmethod
-    def _run(command: list[str], engine: str, *, input_bytes: bytes | None = None) -> None:
+    def _run(
+        command: list[str], engine: str, *, check: Check | None = None, input_bytes: bytes | None = None,
+    ) -> None:
+        if check:
+            check()
+        deadline = time.monotonic() + 120
         try:
-            subprocess.run(command, input=input_bytes, capture_output=True, check=True, timeout=120)
-        except subprocess.CalledProcessError as error:
-            detail = error.stderr.decode("utf-8", errors="replace").strip()
-            raise AIError(f"{engine} không thể tạo âm thanh: {detail}") from error
-        except (OSError, subprocess.TimeoutExpired) as error:
+            process = subprocess.Popen(
+                command, stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW,
+            )
+        except OSError as error:
             raise AIError(f"Không thể chạy {engine}: {error}") from error
+        try:
+            while True:
+                if check:
+                    check()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AIError(f"{engine} vượt thời hạn tạo âm thanh.")
+                try:
+                    _, stderr = process.communicate(input_bytes, timeout=min(0.2, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    input_bytes = None
+            if process.returncode:
+                detail = stderr.decode("utf-8", errors="replace").strip()[-2000:]
+                raise AIError(f"{engine} không thể tạo âm thanh: {detail}")
+        finally:
+            stop_subprocess(process)
+            if process.stderr is not None:
+                process.stderr.close()
+            if process.stdin is not None:
+                process.stdin.close()

@@ -1,0 +1,19 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import capability, gb, heading, icon %}
+{% set page_key = 'system' %}
+{% set page_title = 'Hệ thống' %}
+{% block content %}
+<div class="page-heading"><div><h1>Hệ thống</h1><p>Kiểm tra thư viện, thiết bị và mô hình AI trên máy chủ.</p></div><a href="/system" class="button quiet compact">{{ icon('refresh',16) }} Làm mới</a></div>
+<section class="card system-card">
+  {{ heading('monitor','Môi trường xử lý') }}
+  <ul class="system-list">
+    <li>{{ icon('monitor',19) }}<strong>FFmpeg</strong>{{ capability(health.ffmpeg) }}</li>
+    <li>{{ icon('activity',19) }}<strong>FFprobe</strong>{{ capability(health.ffprobe) }}</li>
+    {% if health.gpu %}<li>{{ icon('cpu',19) }}<strong>Thiết bị xử lý</strong><span>{{ health.gpu.name or 'GPU NVIDIA (CUDA)' if health.gpu.available else 'CPU' }}</span></li>{% endif %}
+    {% if health.disk %}<li>{{ icon('disk',19) }}<strong>Dung lượng trống</strong><span>{{ gb(health.disk.free_bytes) }}</span></li>{% endif %}
+    <li>{{ icon('language',19) }}<strong>Ollama Qwen</strong>{% if health.ollama.installed %}<span class="ready">{{ health.ollama.model }}</span>{% else %}{{ capability(health.ollama.installed) }}{% endif %}</li>
+    <li>{{ icon('wave',19) }}<strong>Tách âm thanh bằng AI</strong>{{ capability(health.separation) }}</li>
+    <li>{{ icon('headphone',19) }}<strong>Phân biệt người nói</strong>{{ capability(health.diarization) }}</li>
+  </ul>
+</section>
+{% endblock %}

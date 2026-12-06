@@ -1,0 +1,58 @@
+{% macro icon(name, size=17, classes='') -%}
+  <svg width="{{ size }}" height="{{ size }}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" class="{{ classes }}" aria-hidden="true"><use href="/static/icons.svg#{{ name }}"></use></svg>
+{%- endmacro %}
+
+{% macro brand() -%}
+  <a class="brand" href="/" aria-label="VietDub, trang chủ">
+    <span class="brand-icon">{{ icon('wave', 24) }}</span>
+    <span><strong>VietDub<span class="brand-period">.</span></strong><small>AI Video Translator</small></span>
+  </a>
+{%- endmacro %}
+
+{% macro heading(name, title, element='h2') -%}
+<div class="card-heading">
+  <span class="heading-icon">{{ icon(name, 19) }}</span>
+  <{{ element }}>{{ title }}</{{ element }}>
+  {% if caller is defined %}{{ caller() }}{% endif %}
+</div>
+{%- endmacro %}
+
+{% macro state(state) -%}
+  {% set labels = {'draft':'Bản nháp','queued':'Đang chờ','running':'Đang xử lý','paused':'Đã tạm dừng','review':'Chờ duyệt','completed':'Hoàn tất','cancelled':'Đã hủy','failed':'Có lỗi'} %}
+  <span class="state-pill state-{{ state }}" data-status-state><i></i>{{ labels.get(state,state) }}</span>
+{%- endmacro %}
+
+{% macro seconds(value) -%}
+  {%- if value is none %}—{% else -%}
+    {%- set value = value|int -%}
+    {%- if value >= 3600 %}{{ value // 3600 }}:{% endif -%}
+    {{ '%02d:%02d'|format(value // 60 % 60, value % 60) }}
+  {%- endif %}
+{%- endmacro %}
+
+{% macro stamp(value) -%}
+  {% if value %}<time datetime="{{ value }}" data-local-time>{{ value }}</time>{% else %}—{% endif %}
+{%- endmacro %}
+
+{% macro gb(value) -%}
+  {{ '%.1f GiB'|format(value / 1073741824)|replace('.', ',') if value is number else '—' }}
+{%- endmacro %}
+
+{% macro capability(value) -%}
+  {% if value is none %}<span>Chưa xác định</span>{% elif value %}<span class="ready">Sẵn sàng</span>{% else %}<span class="unavailable">Chưa sẵn sàng</span>{% endif %}
+{%- endmacro %}
+
+{% macro tracks_select(id, title, tracks, value, disabled=false) -%}
+<label class="field" for="{{ id }}">
+  <span>{{ title }}</span>
+  <div class="select-wrap">
+    <select name="{{ id }}" id="{{ id }}"{% if disabled or not tracks %} disabled{% endif %}>
+      <option value="">Tự động</option>
+      {% for track in tracks %}
+        <option value="{{ track.index }}"{% if value == track.index %} selected{% endif %}>#{{ track.index }} · {{ track.title or track.role or track.language or 'Âm thanh' }}{% if track.channels %} · {{ track.channels }} kênh{% endif %}{% if track.codec %} · {{ track.codec|upper }}{% endif %}</option>
+      {% endfor %}
+    </select>
+    {{ icon('down', 15, 'select-chevron') }}
+  </div>
+</label>
+{%- endmacro %}

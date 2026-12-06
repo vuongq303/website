@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import csv
+import importlib.util
 import json
 import os
 import shutil
+import site
 import subprocess
 import sys
-import time
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -17,14 +18,35 @@ from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA = Path(os.getenv("VIDEO_TRANSLATOR_DATA", ROOT / "data")).expanduser().resolve()
-MODELS = Path(os.getenv("VIDEO_TRANSLATOR_MODELS", ROOT / "models")).expanduser().resolve()
+
+
+def resolve_local_path(value: str | Path) -> Path:
+    path = Path(os.path.expandvars(str(value))).expanduser()
+    return (ROOT / path).resolve()
+
+
+def _env_path(name: str, default: Path) -> Path:
+    return resolve_local_path(os.getenv(name) or default)
+
+
+def executable(name: str, default: str) -> str:
+    """Resolve a configured executable, with relative paths based at the project root."""
+    value = os.path.expandvars(os.getenv(name) or default).strip()
+    if Path(value).parent != Path(".") or value.startswith((".", "~")):
+        return str(resolve_local_path(value))
+    return shutil.which(value) or value
+
+
+DATA = _env_path("VIDEO_TRANSLATOR_DATA", ROOT / "data")
+MODELS = _env_path("VIDEO_TRANSLATOR_MODELS", ROOT / "models")
+LOGS = _env_path("VIDEO_TRANSLATOR_LOGS", DATA / "logs")
 ORIGINALS = DATA / "originals"
 WORK = DATA / "work"
 OUTPUT = DATA / "output"
 UPLOADS = DATA / "uploads"
-FFMPEG = os.getenv("FFMPEG_PATH", "ffmpeg")
-FFPROBE = os.getenv("FFPROBE_PATH", "ffprobe")
+FFMPEG = executable("FFMPEG_PATH", "ffmpeg")
+FFPROBE = executable("FFPROBE_PATH", "ffprobe")
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CORE_PROCESSING = ("faster-whisper", "ctranslate2", "numpy", "soundfile")
 _STORAGE_LOCATIONS = {
     "originals": ORIGINALS,
@@ -32,12 +54,94 @@ _STORAGE_LOCATIONS = {
     "output": OUTPUT,
     "uploads": UPLOADS,
     "models": MODELS,
+    "logs": LOGS,
 }
+_dll_directory_handles = []
 
 
 def ensure_storage() -> None:
-    for location in (ORIGINALS, WORK, OUTPUT, UPLOADS):
+    for location in (ORIGINALS, WORK, OUTPUT, UPLOADS, LOGS):
         location.mkdir(parents=True, exist_ok=True)
+
+
+def stop_subprocess(process: subprocess.Popen) -> None:
+    """Stop this child and release Windows file handles before cleaning outputs."""
+    if process.poll() is None:
+        try:
+            process.kill()
+        except OSError:
+            if process.poll() is None:
+                raise
+    process.wait(timeout=5)
+
+
+def nvidia_smi() -> str | None:
+    command = shutil.which("nvidia-smi")
+    if command or os.name != "nt":
+        return command
+    for parent, suffix in (
+        ("SystemRoot", Path("System32/nvidia-smi.exe")),
+        ("ProgramFiles", Path("NVIDIA Corporation/NVSMI/nvidia-smi.exe")),
+    ):
+        if base := os.getenv(parent):
+            candidate = Path(base) / suffix
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+@lru_cache(maxsize=1)
+def prepare_cuda_dlls() -> tuple[str, ...]:
+    """Make Windows CUDA 12/cuDNN 9 DLLs visible to the venv's native extensions."""
+    if os.name != "nt":
+        return ()
+    candidates = [
+        resolve_local_path(part.strip())
+        for part in os.getenv("CUDA_DLL_DIRS", "").split(os.pathsep) if part.strip()
+    ]
+    specification = importlib.util.find_spec("torch")
+    if specification and specification.submodule_search_locations:
+        candidates.extend(Path(package) / "lib" for package in specification.submodule_search_locations)
+    for location in site.getsitepackages():
+        root = Path(location) / "nvidia"
+        for package in ("cublas", "cudnn", "cuda_runtime"):
+            candidates.extend((root / package / "bin", root / package / "lib"))
+    if toolkit := os.getenv("CUDA_PATH"):
+        candidates.append(resolve_local_path(toolkit) / "bin")
+
+    added = []
+    for directory in dict.fromkeys(candidates):
+        if directory.is_dir():
+            try:
+                _dll_directory_handles.append(os.add_dll_directory(str(directory)))
+            except OSError:
+                continue
+            added.append(str(directory))
+    if added:
+        # Some native libraries discover dependencies using the process PATH.
+        os.environ["PATH"] = os.pathsep.join([*added, os.environ.get("PATH", "")])
+    return tuple(added)
+
+
+def cuda_device_count() -> int:
+    """Return GPUs usable by the Faster-Whisper runtime in this process."""
+    prepare_cuda_dlls()
+    try:
+        import ctranslate2
+
+        count = ctranslate2.get_cuda_device_count()
+        if not count or not ctranslate2.get_supported_compute_types("cuda"):
+            return 0
+        if os.name == "nt":
+            from ctypes import WinDLL
+
+            # CTranslate2 loads these lazily on some builds. Detect missing DLLs
+            # before choosing CUDA or presenting it as available in the interface.
+            WinDLL("cublas64_12.dll")
+            WinDLL("cudnn64_9.dll")
+        return count
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return 0
 
 
 def processing_packages() -> dict:
@@ -61,7 +165,7 @@ def _number(text: str, factor: int = 1) -> float | int | None:
 
 
 def _gpu_metrics() -> list[dict]:
-    command = shutil.which("nvidia-smi")
+    command = nvidia_smi()
     if not command:
         return []
     try:
@@ -72,7 +176,7 @@ def _gpu_metrics() -> list[dict]:
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True, text=True, timeout=3, check=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            creationflags=CREATE_NO_WINDOW,
         )
     except (OSError, subprocess.SubprocessError):
         return []
@@ -97,17 +201,12 @@ def _gpu_metrics() -> list[dict]:
 
 @lru_cache(maxsize=1)
 def _cuda_device_count() -> int:
-    # FastAPI and Celery's parent process must not create a CUDA context.
-    # Isolate the device check in a process that exits before either can fork.
-    script = (
-        "import ctranslate2; "
-        "count = ctranslate2.get_cuda_device_count(); "
-        "print(count if count and ctranslate2.get_supported_compute_types('cuda') else 0)"
-    )
+    # Keep CUDA contexts and loaded libraries out of the web process.
+    script = "from backend.system import cuda_device_count; print(cuda_device_count())"
     try:
         output = subprocess.check_output(
-            [sys.executable, "-c", script], stderr=subprocess.DEVNULL, text=True, timeout=3,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            [sys.executable, "-c", script], stderr=subprocess.DEVNULL, text=True, timeout=6,
+            cwd=ROOT, creationflags=CREATE_NO_WINDOW,
         )
         return int(output.strip())
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -141,7 +240,7 @@ def ollama_url(url: str | None = None) -> str:
     configured_hosts = {
         host.strip().lower() for host in os.getenv("OLLAMA_ALLOWED_HOSTS", "").split(",") if host.strip()
     }
-    allowed = {"127.0.0.1", "::1", "localhost", "ollama", *configured_hosts}
+    allowed = {"127.0.0.1", "::1", "localhost", *configured_hosts}
     if (
         endpoint.scheme not in {"http", "https"}
         or endpoint.hostname not in allowed
@@ -164,8 +263,8 @@ def ollama_opener():
     return build_opener(ProxyHandler({}), _NoRedirect())
 
 
-def ollama_status() -> dict:
-    model = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
+def ollama_status(model: str | None = None) -> dict:
+    model = model or os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
     result = {"available": False, "model": model, "installed": False}
     try:
         # Use the internal service directly and never follow an unexpected redirect.
@@ -214,103 +313,37 @@ def check_storage(source: Path, seconds: float) -> None:
             raise RuntimeError(f"Ổ đĩa {purpose} cần ít nhất {required / 1024**3:.1f} GiB dung lượng trống.")
 
 
-def _cgroup_dir() -> Path:
-    root = Path("/sys/fs/cgroup")
-    try:
-        with Path("/proc/self/cgroup").open(encoding="ascii") as membership:
-            for entry in membership:
-                if entry.startswith("0::"):
-                    group = root / entry.partition("0::")[2].strip().lstrip("/")
-                    if group.resolve().is_relative_to(root) and group.is_dir():
-                        return group
-    except OSError:
-        pass
-    return root
-
-
-def _cgroup_file(group: Path, name: str) -> str:
-    try:
-        return (group / name).read_text(encoding="ascii").strip()
-    except OSError:
-        return ""
-
-
-def _cgroup_cpu_time(group: Path) -> int | None:
-    for line in _cgroup_file(group, "cpu.stat").splitlines():
-        label, _, value = line.partition(" ")
-        if label == "usage_usec" and value.isdecimal():
-            return int(value)
-    return None
-
-
-def _cpu_metrics(group: Path) -> tuple[dict, dict | None]:
-    host_cores = os.cpu_count() or 1
-    start = _cgroup_cpu_time(group)
-    clock = time.monotonic()
+def _cpu_metrics() -> dict:
     try:
         import psutil
 
         host_percent = psutil.cpu_percent(interval=0.12)
     except (ImportError, OSError):
         host_percent = None
-        if start is not None:
-            time.sleep(0.12)
-    host = {"usage_percent": host_percent, "logical_cores": host_cores, "scope": "host"}
-    end = _cgroup_cpu_time(group)
-    elapsed = time.monotonic() - clock
-    if start is None or end is None or end < start or elapsed <= 0:
-        return host, None
-
-    affinity = getattr(os, "sched_getaffinity", None)
-    try:
-        cores = len(affinity(0)) if affinity else host_cores
-    except OSError:
-        cores = host_cores
-    limit = _cgroup_file(group, "cpu.max").split()
-    if len(limit) == 2:
-        quota, period = limit
-        if quota.isdecimal() and period.isdecimal() and int(period) > 0:
-            cores = min(cores, int(quota) / int(period))
-    if cores <= 0:
-        return host, None
-    percent = round(min(100, (end - start) / (elapsed * 1_000_000 * cores) * 100), 1)
-    return host, {"usage_percent": percent, "logical_cores": cores, "scope": "cgroup"}
+    return {"usage_percent": host_percent, "logical_cores": os.cpu_count() or 1, "scope": "host"}
 
 
-def _memory_metrics(group: Path) -> tuple[dict, dict | None]:
-    maximum = _cgroup_file(group, "memory.max")
-    current = _cgroup_file(group, "memory.current")
+def _memory_metrics() -> dict:
     try:
         import psutil
 
         available = psutil.virtual_memory()
     except (ImportError, OSError):
         available = None
-    host = {
+    return {
         "total_bytes": available.total if available else None,
         "used_bytes": available.total - available.available if available else None,
         "available_bytes": available.available if available else None,
         "usage_percent": available.percent if available else None,
         "scope": "host",
     }
-    if not current.isdecimal():
-        return host, None
-    total = int(maximum) if maximum.isdecimal() and int(maximum) > 0 else None
-    used = int(current)
-    return host, {
-        "total_bytes": total,
-        "used_bytes": used,
-        "available_bytes": max(0, total - used) if total else None,
-        "usage_percent": round(min(100, 100 * used / total), 1) if total else None,
-        "scope": "cgroup",
-    }
 
 
 def bandit_assets() -> tuple[Path, Path]:
     root = MODELS / "bandit-v2"
     return (
-        Path(os.getenv("VIDEO_TRANSLATOR_BANDIT_SOURCE", root / "source")).expanduser().resolve(),
-        Path(os.getenv("VIDEO_TRANSLATOR_BANDIT_CHECKPOINT", root / "model.ckpt")).expanduser().resolve(),
+        _env_path("VIDEO_TRANSLATOR_BANDIT_SOURCE", root / "source"),
+        _env_path("VIDEO_TRANSLATOR_BANDIT_CHECKPOINT", root / "model.ckpt"),
     )
 
 
@@ -333,19 +366,42 @@ def _cache_has_files(repository: str, filenames: tuple[str, ...]) -> bool:
 
 
 def _model_label(location: str) -> str:
-    path = Path(location).expanduser()
+    path = Path(location)
     if path.is_absolute() or path.exists():
         return path.name
     return location
+
+
+def model_reference(name: str, default: str, *, selected: str | None = None) -> str:
+    """Interpret local file paths the same way for the API, setup, and worker."""
+    value = selected or os.getenv(name) or default
+    path = resolve_local_path(value)
+    if name == "WHISPER_MODEL" and Path(value).name == value:
+        provisioned = MODELS / "whisper" / value
+        if (provisioned / "model.bin").is_file():
+            return str(provisioned)
+    if path.exists() or path.is_relative_to(MODELS) or Path(value).is_absolute() or value.startswith((".", "~")):
+        return str(path)
+    return value
+
+
+def _selected_models() -> dict:
+    from .model_settings import snapshot
+
+    try:
+        return snapshot()
+    except (AttributeError, OSError, TypeError, ValueError):
+        return {}
 
 
 def model_status() -> dict:
     from .ai import VietnameseTTS
 
     packages = processing_packages()
-    translation = ollama_status()
-    asr_name = os.getenv("WHISPER_MODEL", "small")
-    diarization_name = os.getenv("PYANNOTE_MODEL", "pyannote/speaker-diarization-community-1")
+    selected = _selected_models()
+    translation = ollama_status(selected.get("OLLAMA_MODEL"))
+    asr_name = model_reference("WHISPER_MODEL", "small", selected=selected.get("WHISPER_MODEL"))
+    diarization_name = model_reference("PYANNOTE_MODEL", "pyannote/speaker-diarization-community-1")
     asr_ready = False
     if packages.get("faster-whisper"):
         asr_path = Path(asr_name).expanduser()
@@ -390,14 +446,10 @@ def model_status() -> dict:
 
 
 def resource_status() -> dict:
-    group = _cgroup_dir()
     devices = _gpu_metrics()
-    cpu, container_cpu = _cpu_metrics(group)
-    memory, container_memory = _memory_metrics(group)
     return {
-        "cpu": cpu,
-        "memory": memory,
-        "container": {"cpu": container_cpu, "memory": container_memory},
+        "cpu": _cpu_metrics(),
+        "memory": _memory_metrics(),
         "gpu": {
             **gpu_status(devices),
             "device_count": len(devices),
@@ -420,7 +472,7 @@ def health() -> dict:
         "gpu": gpu_status(),
         "packages": packages,
         "disk": storage_status(),
-        "ollama": ollama_status(),
+        "ollama": ollama_status(_selected_models().get("OLLAMA_MODEL")),
         "diarization": packages["pyannote.audio"] is not None and packages["torch"] is not None,
         "separation": _bandit_installed(packages),
     }

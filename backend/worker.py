@@ -1,4 +1,4 @@
-"""Celery entry points for durable stages and local voice synthesis."""
+"""Independent MySQL-backed video worker with isolated stage processes."""
 
 from __future__ import annotations
 
@@ -6,67 +6,33 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import logging
+import multiprocessing
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
+import socket
 from threading import Event, Thread
 import time
 from uuid import uuid4
 
-from celery import Celery
-from celery.signals import worker_ready
-from celery.worker import state as worker_state
-from celery.worker.control import inspect_command
-from kombu.exceptions import OperationalError as BrokerError
+import psutil
 import pymysql
+from sqlalchemy.exc import SQLAlchemyError
 
 from .pipeline import execute, following_stage, write_json
 from .store import Store
-from .system import DATA, MODELS, ORIGINALS, OUTPUT, WORK, ensure_storage
+from .system import DATA, MODELS, ORIGINALS, OUTPUT, WORK, ensure_storage, resource_status
 
 
 LOGGER = logging.getLogger(__name__)
 STORE = Store()
+DB_ERRORS = (pymysql.MySQLError, SQLAlchemyError)
 LEASE_SECONDS = 120
+HEARTBEAT_SECONDS = 10
 ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 SOURCE_PATTERN = re.compile(r"source\.(mp4|mkv|avi|mov|webm)")
-PROCESS_STAGE = "video.process_stage"
-PREVIEW_VOICE = "video.preview_voice"
-MAINTENANCE = "video.maintenance"
-VIDEO_QUEUE = "video"
-MAINTENANCE_QUEUE = "video-maintenance"
-
-celery_app = Celery(
-    "video_translator",
-    broker=os.environ.get("CELERY_BROKER_URL", "redis://127.0.0.1:6379/0"),
-)
-celery_app.conf.update(
-    task_default_queue=VIDEO_QUEUE,
-    task_ignore_result=True,
-    task_serializer="json",
-    accept_content=["json"],
-    broker_connection_retry_on_startup=True,
-    broker_connection_timeout=2,
-    broker_transport_options={
-        "socket_connect_timeout": 2,
-        "socket_timeout": 2,
-        "visibility_timeout": 12 * 60 * 60,
-        "queue_order_strategy": "priority",
-    },
-    task_publish_retry=False,
-    task_acks_late=True,
-    task_reject_on_worker_lost=True,
-    worker_prefetch_multiplier=1,
-    worker_max_tasks_per_child=16,
-    task_routes={MAINTENANCE: {"queue": MAINTENANCE_QUEUE}},
-    beat_schedule={
-        "dispatch-and-recover-stages": {
-            "task": MAINTENANCE, "schedule": 20.0,
-            "options": {"queue": MAINTENANCE_QUEUE, "expires": 90},
-        },
-    },
-)
 
 
 def _integer_env(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -77,140 +43,94 @@ def _integer_env(name: str, default: int, minimum: int, maximum: int) -> int:
     return max(minimum, min(maximum, value))
 
 
-def _available_ram() -> int:
-    limits = []
-    try:
-        limits.append(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
-    except (OSError, ValueError, AttributeError):
-        pass
-    for path in (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")):
-        try:
-            limits.append(int(path.read_text(encoding="ascii").strip()))
-        except (OSError, ValueError):
-            pass
-    return min(limits) if limits else 0
+def _stage_slots(resources: dict) -> int:
+    limit = _integer_env("VIDEO_WORKER_SLOTS", 1, 1, 64)
+    ram = psutil.virtual_memory().total
+    bytes_per_stage = _integer_env("VIDEO_WORKER_GIB_PER_STAGE", 6, 1, 256) * 1024**3
+    if resources.get("gpu", {}).get("devices"):
+        # All processes on this installation share the same GPU and local LLM.
+        return 1
+    return min(limit, max(1, ram // bytes_per_stage))
 
 
-def _stage_slots() -> int:
-    limit = _integer_env("CELERY_STAGE_SLOTS", 1, 1, 64)
-    ram = _available_ram()
-    bytes_per_stage = _integer_env("CELERY_GIB_PER_STAGE", 6, 1, 256) * 1024**3
-    if ram > 0:
-        limit = min(limit, max(1, ram // bytes_per_stage))
-    # Multiple jobs must not contend for the same exposed GPU and Ollama model.
-    if Path("/dev/nvidiactl").exists():
-        limit = 1
-    return limit
-
-
-def _lock_key(scope: str, identifier: str | int) -> str:
-    return hashlib.sha256(f"video-translator/{scope}/{identifier}".encode()).hexdigest()
-
-
-def _try_lock(connection, scope: str, identifier: str | int) -> bool:
-    key = _lock_key(scope, identifier)
-    acquired = connection.execute(
-        "SELECT GET_LOCK(SHA2(CONCAT(DATABASE(), ':', %s), 256), 0) AS acquired", (key,),
-    ).fetchone()
-    return acquired["acquired"] == 1
+def _lock_name(connection, scope: str, identifier: str | int) -> str:
+    database = connection.execute("SELECT DATABASE() AS name").fetchone()["name"]
+    text = f"video-translator/{database}/{scope}/{identifier}"
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 @contextmanager
-def _processing_lock(scope: str, identifier: str, *, resource_slot: bool = True):
-    # Session locks cover a whole stage, independently of per-transaction lease updates.
-    # Closing the connection releases the locks even when a Celery child is killed.
-    with STORE.connect() as connection:
-        acquired = _try_lock(connection, scope, identifier)
-        if acquired and resource_slot:
-            acquired = any(_try_lock(connection, "slot", index) for index in range(_stage_slots()))
+def _named_lock(connection, scope: str, identifier: str | int):
+    name = _lock_name(connection, scope, identifier)
+    with connection.advisory_lock(name) as acquired:
         connection.commit()
         yield acquired
 
 
+@contextmanager
+def _resource_slot(slots: int):
+    with STORE.connect() as connection:
+        for index in range(slots):
+            with _named_lock(connection, "slot", index) as acquired:
+                if acquired:
+                    yield connection
+                    return
+        yield None
+
+
 def _error_text(error: Exception) -> str:
     detail = str(error).strip() or type(error).__name__
-    detail = detail.replace(str(DATA), "[dữ liệu]").replace(str(MODELS), "[mô hình]")
-    return detail[-3500:]
+    for value in (str(DATA), str(MODELS), os.getenv("DATABASE_URL"), os.getenv("MYSQL_PASSWORD"), os.getenv("HF_TOKEN")):
+        if value:
+            detail = detail.replace(value, "[ẩn]")
+    return re.sub(r"(?i)\b(https?://[^\s?]+)\?[^\s]+", r"\1?[ẩn]", detail)[-3500:]
 
 
-def kick_pending() -> int:
-    """Recover expired entries and enqueue durable, undispatched stage tickets."""
-    count = 0
+def _kill_descendants(parent_pid: int) -> None:
     try:
-        with _processing_lock("dispatch", VIDEO_QUEUE, resource_slot=False) as acquired:
-            if not acquired:
-                return 0
-            STORE.recover_stages()
-            with celery_app.connection_for_write() as broker:
-                capacity = max(2, 2 * _integer_env("CELERY_STAGE_SLOTS", 1, 1, 64))
-                queue = celery_app.amqp.queues[VIDEO_QUEUE](broker.default_channel)
-                _, depth, _ = queue.queue_declare()
-                room = capacity - depth
-                if room < 1:
-                    return 0
-                pending = STORE.reserve_dispatches(limit=room, delay_seconds=180)
-                for ticket in pending:
-                    celery_app.send_task(
-                        PROCESS_STAGE,
-                        args=(str(ticket["job_id"]), ticket["stage"], str(ticket["generation"])),
-                        connection=broker, retry=False, priority=5,
-                    )
-                    count += 1
-    except (BrokerError, OSError, pymysql.MySQLError) as error:
-        # The MySQL ticket remains pending. The periodic sweep retries it.
-        LOGGER.warning("Stage dispatch deferred: %s", type(error).__name__)
-    return count
+        children = psutil.Process(parent_pid).children(recursive=True)
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return
+    for child in reversed(children):
+        try:
+            child.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+
+def _watch_parent(exit_event: Event) -> None:
+    parent = multiprocessing.parent_process()
+    if parent is None:
+        return
+    while not exit_event.wait(1.0):
+        if not parent.is_alive():
+            _kill_descendants(os.getpid())
+            os._exit(1)
 
 
 class StageInterrupted(Exception):
-    """A user action or loss of ownership interrupted the stage at a safe point."""
+    """A safe checkpoint accepted a stop, cancellation, or loss of lease."""
 
 
-class StageLease:
-    def __init__(self, job_id: str, stage: str, generation: str, owner: str):
+class StageControl:
+    def __init__(self, job_id: str, stage: str, generation: str, claim_id: str, stop):
         self.job_id = job_id
         self.stage = stage
         self.generation = generation
-        self.owner = owner
-        self.done = Event()
-        self.lost = Event()
+        self.claim_id = claim_id
+        self.stop = stop
         self.last_check = 0.0
         self.last_report = 0.0
         self.last_message = None
 
-    def __enter__(self):
-        self.thread = Thread(target=self._renew, name="stage-lease", daemon=True)
-        self.thread.start()
-        return self
-
-    def __exit__(self, *_exc_info):
-        self.done.set()
-        self.thread.join(timeout=1)
-
-    def _renew(self):
-        renewed_at = time.monotonic()
-        while not self.done.wait(15):
-            try:
-                still_owned = STORE.heartbeat_stage(
-                    self.job_id, self.stage, self.generation, self.owner, lease_seconds=LEASE_SECONDS,
-                )
-                if not still_owned:
-                    self.lost.set()
-                    return
-                renewed_at = time.monotonic()
-            except (OSError, pymysql.MySQLError):
-                if time.monotonic() - renewed_at > LEASE_SECONDS - 20:
-                    self.lost.set()
-                    return
-
     def check(self, *, force=False):
-        if self.lost.is_set():
-            raise StageInterrupted("Quyền xử lý của worker đã hết hạn.")
+        if self.stop.is_set():
+            raise StageInterrupted("Đã nhận yêu cầu dừng worker.")
         now = time.monotonic()
-        if force or now - self.last_check > 0.5:
-            job = STORE.get(self.job_id)
-            if not job or job["state"] != "running" or job.get("control"):
-                raise StageInterrupted("Đã nhận yêu cầu dừng xử lý.")
+        if force or now - self.last_check >= 0.5:
+            current = STORE.get(self.job_id)
+            if not current or current["state"] != "running" or current["stage"] != self.stage or current.get("control"):
+                raise StageInterrupted("Đã nhận yêu cầu tạm dừng hoặc hủy tác vụ.")
             self.last_check = now
 
     def report(self, stage, fraction, message, processed_seconds=None):
@@ -218,162 +138,373 @@ class StageLease:
         now = time.monotonic()
         change = (stage, message)
         if change != self.last_message or now - self.last_report >= 0.5 or fraction >= 1:
-            STORE.report(
+            if not STORE.report(
                 self.job_id, stage, max(0.0, min(100.0, 100 * fraction)), message, processed_seconds,
-                generation=self.generation, claim_id=self.owner,
-            )
+                generation=self.generation, claim_id=self.claim_id,
+            ):
+                raise StageInterrupted("Quyền xử lý của worker đã hết hạn.")
             self.last_message = change
             self.last_report = now
 
 
-def _source_path(job_id: str, source_name: str) -> Path:
-    if not SOURCE_PATTERN.fullmatch(source_name):
-        raise ValueError("Đường dẫn video nguồn không hợp lệ.")
-    return ORIGINALS / job_id / source_name
-
-
-def _execute_claim(job: dict, stage: str, generation: str, claim_id: str) -> None:
-    job_id = str(job["id"])
-    with StageLease(job_id, stage, generation, claim_id) as lease:
-        try:
-            ensure_storage()
-            result = execute(
-                stage, _source_path(job_id, job["source_name"]), WORK / job_id, OUTPUT / job_id,
-                job["options"], job["metadata"], lease.report, lease.check,
-            )
-            lease.check(force=True)
-        except StageInterrupted as error:
-            STORE.finish_stage(job_id, stage, generation, claim_id, state="queued", message=str(error))
-            return
-        except (pymysql.OperationalError, pymysql.InterfaceError):
-            # A lease renewal or maintenance will recover the ticket after a database outage.
-            raise
-        except Exception as error:
-            detail = _error_text(error)
-            LOGGER.exception("Video stage %s failed for job %s", stage, job_id)
-            STORE.finish_stage(
-                job_id, stage, generation, claim_id, state="failed", error=detail,
-                message=f"Lỗi xử lý: {detail}",
-            )
-            return
-
-        next_stage = None if result.state else following_stage(stage, job["options"])
-        STORE.finish_stage(
-            job_id, stage, generation, claim_id, next_stage=next_stage, state=result.state,
-            message=result.message, result=result.result, metadata=result.metadata,
-        )
-
-
-@celery_app.task(bind=True, name=PROCESS_STAGE, max_retries=None)
-def process_stage(self, job_id: str, stage: str, generation: str) -> None:
-    if not ID_PATTERN.fullmatch(job_id):
-        return
-    claim_id = str(uuid4())
+def _execute_stage(job: dict, claim_id: str, stop) -> None:
+    job_id, stage, generation = job["id"], job["stage"], job["generation"]
+    control = StageControl(job_id, stage, generation, claim_id, stop)
     try:
-        with _processing_lock("job", job_id) as available:
-            if not available:
-                raise self.retry(countdown=5)
-            job = STORE.claim_stage(job_id, stage, generation, claim_id, lease_seconds=LEASE_SECONDS)
-            if job is None:
-                return
-            _execute_claim(job, stage, generation, claim_id)
-    except (pymysql.OperationalError, pymysql.InterfaceError) as error:
-        raise self.retry(exc=error, countdown=10)
-    kick_pending()
+        ensure_storage()
+        if not ID_PATTERN.fullmatch(job_id) or not SOURCE_PATTERN.fullmatch(job["source_name"]):
+            raise ValueError("Đường dẫn video nguồn không hợp lệ.")
+        for key in ("WHISPER_MODEL", "OLLAMA_MODEL"):
+            value = job["options"].get("_models", {}).get(key)
+            if isinstance(value, str) and value:
+                os.environ[key] = value
+        work = WORK / job_id
+        if stage == "synthesize":
+            timeline = STORE.load_timeline(job_id)
+            if timeline is not None:
+                work.mkdir(parents=True, exist_ok=True)
+                write_json(work / "timeline.json", timeline)
+        result = execute(
+            stage, ORIGINALS / job_id / job["source_name"], work, OUTPUT / job_id,
+            job["options"], job["metadata"], control.report, control.check,
+        )
+        control.check(force=True)
+    except StageInterrupted as error:
+        if not stop.is_set():
+            STORE.finish_stage(job_id, stage, generation, claim_id, state="queued", message=str(error))
+        return
+    except DB_ERRORS:
+        raise
+    except Exception as error:
+        if stop.is_set():
+            return
+        detail = _error_text(error)
+        LOGGER.exception("Video stage %s failed for job %s", stage, job_id)
+        STORE.finish_stage(
+            job_id, stage, generation, claim_id, state="failed", error=detail,
+            message=f"Lỗi xử lý: {detail}",
+        )
+        return
 
-
-def request_voice_preview(preview_id: str, text: str, voice: str, rate: float, pitch: float):
-    if not ID_PATTERN.fullmatch(preview_id):
-        raise ValueError("Mã nghe thử giọng không hợp lệ.")
-    return celery_app.send_task(
-        PREVIEW_VOICE, args=(preview_id, text, voice, rate, pitch),
-        argsrepr="(<voice preview>)", retry=False, priority=0,
+    next_stage = None if result.state else following_stage(stage, job["options"])
+    STORE.finish_stage(
+        job_id, stage, generation, claim_id, next_stage=next_stage, state=result.state,
+        message=result.message, result=result.result, metadata=result.metadata,
+        timeline=result.timeline, files=result.files,
     )
 
 
-@celery_app.task(bind=True, name=PREVIEW_VOICE, max_retries=24)
-def preview_voice(self, preview_id: str, text: str, voice: str, rate: float, pitch: float) -> None:
+def _execute_preview(item: dict, claim_id: str, stop) -> None:
     from .ai import VietnameseTTS
 
+    preview_id = item["id"]
     if not ID_PATTERN.fullmatch(preview_id):
         return
     directory = WORK / "previews" / preview_id
-    output = directory / "preview.wav"
-    failure = directory / "error.json"
-    with _processing_lock("preview", preview_id) as available:
-        if not available:
-            raise self.retry(countdown=5)
-        if not (directory / "owner").is_file() or output.is_file() or failure.is_file():
+    output, failure = directory / "preview.wav", directory / "error.json"
+
+    def check():
+        if stop.is_set():
+            raise StageInterrupted("Đã nhận yêu cầu dừng worker.")
+
+    try:
+        check()
+        marker = directory / "owner"
+        if not marker.is_file() or marker.read_text(encoding="ascii").strip() != str(item["owner_id"]):
+            raise RuntimeError("Phiên nghe thử đã hết hạn.")
+        if not output.is_file():
+            VietnameseTTS().synthesize(
+                item["text"], item["voice"], output, rate=item["rate"], pitch=item["pitch"], check=check,
+            )
+        check()
+        failure.unlink(missing_ok=True)
+    except StageInterrupted:
+        return
+    except Exception as error:
+        if stop.is_set():
             return
-        try:
-            VietnameseTTS().synthesize(text, voice, output, rate=rate, pitch=pitch)
-        except Exception as error:
-            if (directory / "owner").is_file():
-                write_json(failure, {"error": _error_text(error)})
+        detail = _error_text(error)
+        if directory.is_dir():
+            write_json(failure, {"error": detail})
+        STORE.finish_preview(preview_id, claim_id, "failed", error=detail)
+        return
+    STORE.finish_preview(preview_id, claim_id, "ready")
 
 
-def _cleanup_temporary_files():
+def _child_main(kind: str, item: dict, claim_id: str, stop) -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    done = Event()
+    watcher = Thread(target=_watch_parent, args=(done,), name="worker-parent", daemon=True)
+    watcher.start()
+    try:
+        if kind == "preview":
+            _execute_preview(item, claim_id, stop)
+        else:
+            _execute_stage(item, claim_id, stop)
+    finally:
+        done.set()
+
+
+def _cleanup_temporary_files() -> None:
     now = time.time()
     previews = WORK / "previews"
-    preview_seconds = _integer_env("VIDEO_PREVIEW_TTL_MINUTES", 60, 5, 1440) * 60
+    preview_age = _integer_env("VIDEO_PREVIEW_TTL_MINUTES", 60, 5, 1440) * 60
     if previews.is_dir():
         for path in previews.iterdir():
-            if ID_PATTERN.fullmatch(path.name) and path.is_dir() and not path.is_symlink():
-                with _processing_lock("preview", path.name, resource_slot=False) as acquired:
-                    try:
-                        expired = now - path.stat().st_mtime > preview_seconds
-                    except FileNotFoundError:
-                        continue
-                    if acquired and expired:
-                        shutil.rmtree(path, ignore_errors=True)
+            if not ID_PATTERN.fullmatch(path.name) or not path.is_dir() or path.is_symlink():
+                continue
+            try:
+                if now - path.stat().st_mtime <= preview_age:
+                    continue
+            except FileNotFoundError:
+                continue
+            with STORE.connect() as connection, _named_lock(connection, "preview", path.name) as acquired:
+                if acquired and (STORE.delete_preview(path.name) or STORE.get_preview(path.name) is None):
+                    shutil.rmtree(path, ignore_errors=True)
 
-    cache_seconds = _integer_env("VIDEO_WORK_CACHE_TTL_HOURS", 72, 1, 720) * 3600
-    if not WORK.is_dir():
-        return
+    cache_age = _integer_env("VIDEO_WORK_CACHE_TTL_HOURS", 72, 1, 720) * 3600
     for path in WORK.iterdir():
-        if not ID_PATTERN.fullmatch(path.name) or not path.is_dir() or path.is_symlink():
-            continue
         cache = path / "cache"
-        if not cache.is_dir() or cache.is_symlink():
+        if not ID_PATTERN.fullmatch(path.name) or not cache.is_dir() or path.is_symlink() or cache.is_symlink():
             continue
-        with _processing_lock("job", path.name, resource_slot=False) as acquired:
+        try:
+            expired = now - cache.stat().st_mtime > cache_age
+        except FileNotFoundError:
+            continue
+        if not expired:
+            continue
+        with STORE.connect() as connection, _named_lock(connection, "job", path.name) as acquired:
             if not acquired:
                 continue
             job = STORE.get(path.name)
-            if job and job["state"] == "completed":
-                updated = job["updated_at"]
-                if isinstance(updated, str):
-                    updated = datetime.fromisoformat(updated)
-                if updated.tzinfo is None:
-                    updated = updated.replace(tzinfo=timezone.utc)
-                if now - updated.timestamp() > cache_seconds:
-                    shutil.rmtree(cache, ignore_errors=True)
+            if not job or job["state"] != "completed":
+                continue
+            updated = datetime.fromisoformat(job["updated_at"])
+            if updated.tzinfo is None:
+                updated = updated.replace(tzinfo=timezone.utc)
+            if now - updated.timestamp() > cache_age:
+                shutil.rmtree(cache, ignore_errors=True)
 
 
-@celery_app.task(name=MAINTENANCE, soft_time_limit=60, time_limit=90, acks_late=False)
-def maintenance() -> None:
-    kick_pending()
-    try:
-        _cleanup_temporary_files()
-    except (OSError, pymysql.MySQLError) as error:
-        LOGGER.warning("Temporary cleanup deferred: %s", type(error).__name__)
+def _maintenance(stop: Event) -> None:
+    cleanup_at = 0.0
+    while not stop.is_set():
+        try:
+            STORE.recover_stages()
+            STORE.recover_previews()
+            now = time.monotonic()
+            if now >= cleanup_at:
+                cleanup_at = now + 300
+                from .uploads import cleanup as cleanup_uploads
+                cleanup_uploads(STORE)
+                _cleanup_temporary_files()
+        except (OSError, *DB_ERRORS) as error:
+            LOGGER.warning("Maintenance deferred: %s", type(error).__name__)
+        stop.wait(15)
 
 
-@worker_ready.connect
-def recover_at_startup(**_kwargs):
-    kick_pending()
+class Worker:
+    def __init__(self):
+        self.id = uuid4().hex
+        self.hostname = socket.gethostname()
+        self.stop = Event()
+        marker = os.environ.get("VIDEO_WORKER_STOP_FILE")
+        self.marker = Path(marker).expanduser().resolve() if marker else None
+        self.context = multiprocessing.get_context("spawn")
+        self.stage_timeout = _integer_env("VIDEO_WORKER_STAGE_TIMEOUT", 43200, 5, 604800)
+        self.preview_timeout = _integer_env("VIDEO_WORKER_PREVIEW_TIMEOUT", 180, 5, 3600)
+        self.stop_timeout = _integer_env("VIDEO_WORKER_STOP_TIMEOUT", 30, 1, 300)
+        self.max_attempts = _integer_env("VIDEO_WORKER_MAX_ATTEMPTS", 3, 1, 10)
+        self.resources = None
+        self.next_metrics = 0.0
+        self.preferred_job = None
+        self.last_kind = None
+
+    def request_stop(self, *_args):
+        self.stop.set()
+
+    def shutdown_requested(self) -> bool:
+        if self.marker and self.marker.is_file():
+            self.stop.set()
+        return self.stop.is_set()
+
+    def heartbeat(self, state, kind=None, item=None):
+        now = time.monotonic()
+        if now >= self.next_metrics:
+            self.next_metrics = now + 30
+            try:
+                resources = resource_status()
+                resources["server_slots"] = _stage_slots(resources)
+                self.resources = resources
+            except OSError:
+                LOGGER.warning("Worker resources unavailable.")
+        STORE.heartbeat_worker(
+            self.id, hostname=self.hostname, pid=os.getpid(), state=state,
+            active_job_id=item["id"] if kind == "stage" else None,
+            stage=item["stage"] if kind == "stage" else kind, resources=self.resources,
+        )
+
+    def claim(self):
+        claim_id = uuid4().hex
+        if self.last_kind != "preview":
+            preview = STORE.claim_preview(claim_id, lease_seconds=LEASE_SECONDS)
+            if preview:
+                return "preview", preview, claim_id
+        job = STORE.claim_next_stage(
+            self.id, claim_id, lease_seconds=LEASE_SECONDS, preferred_job_id=self.preferred_job,
+        )
+        if job:
+            return "stage", job, claim_id
+        if self.last_kind == "preview":
+            preview = STORE.claim_preview(claim_id, lease_seconds=LEASE_SECONDS)
+            if preview:
+                return "preview", preview, claim_id
+        return None
+
+    def renew_claim(self, kind, item, claim_id) -> bool:
+        if kind == "preview":
+            return STORE.heartbeat_preview(item["id"], claim_id, lease_seconds=LEASE_SECONDS)
+        return STORE.heartbeat_stage(
+            item["id"], item["stage"], item["generation"], claim_id, lease_seconds=LEASE_SECONDS,
+        )
+
+    def settle_exit(self, kind, item, claim_id, reason):
+        attempt = item["attempt"]
+        retry = reason == "shutdown" or attempt < self.max_attempts
+        messages = {
+            "shutdown": "Đã lưu tiến độ để tiếp tục sau khi worker khởi động lại.",
+            "timeout": "Công đoạn vượt quá thời gian xử lý được cấu hình.",
+            "crash": "Tiến trình xử lý đóng đột ngột.",
+            "locked": "Công đoạn đang chờ tài nguyên được giải phóng.",
+        }
+        message = messages[reason]
+        delay = (min(60, 2 ** min(attempt, 6)) if retry else 0) if reason != "shutdown" else 0
+        state = "queued" if retry else "failed"
+        if kind == "preview":
+            committed = STORE.finish_preview(
+                item["id"], claim_id, state, error=None if retry else message, retry_delay=delay,
+            )
+            if committed and not retry:
+                directory = WORK / "previews" / item["id"]
+                if directory.is_dir():
+                    write_json(directory / "error.json", {"error": message})
+            return
+        STORE.finish_stage(
+            item["id"], item["stage"], item["generation"], claim_id, state=state, message=message,
+            error=None if retry else message, retry_delay=delay,
+        )
+
+    def watch(self, connection, kind, item, claim_id):
+        stop_child = self.context.Event()
+        process = self.context.Process(target=_child_main, args=(kind, item, claim_id, stop_child))
+        try:
+            process.start()
+        except OSError:
+            self.settle_exit(kind, item, claim_id, "crash")
+            return
+        start = time.monotonic()
+        last_renewed = start
+        next_heartbeat = start
+        stopping_at = None
+        reason = None
+        limit = self.preview_timeout if kind == "preview" else self.stage_timeout
+        try:
+            while process.is_alive():
+                now = time.monotonic()
+                if reason is None:
+                    if self.shutdown_requested():
+                        reason = "shutdown"
+                    elif now - start >= limit:
+                        reason = "timeout"
+                    if reason:
+                        stopping_at = now + self.stop_timeout
+                        stop_child.set()
+
+                if now >= next_heartbeat:
+                    next_heartbeat = now + HEARTBEAT_SECONDS
+                    try:
+                        # Keep the connection holding execution locks live during long stages.
+                        connection.execute("SELECT 1").fetchone()
+                        connection.commit()
+                        if not self.renew_claim(kind, item, claim_id):
+                            process.join(timeout=0.5)
+                            break
+                        last_renewed = now
+                        self.heartbeat("stopping" if reason == "shutdown" else "running", kind, item)
+                    except DB_ERRORS:
+                        if now - last_renewed >= LEASE_SECONDS - HEARTBEAT_SECONDS:
+                            break
+
+                if stopping_at is not None and now >= stopping_at:
+                    break
+                process.join(timeout=0.2)
+        finally:
+            if process.is_alive():
+                stop_child.set()
+                _kill_descendants(process.pid)
+                process.kill()
+            process.join(timeout=5)
+            exit_code = process.exitcode
+            process.close()
+        if reason is not None or exit_code != 0:
+            self.settle_exit(kind, item, claim_id, reason or "crash")
+
+    def run(self):
+        ensure_storage()
+        STORE.initialize()
+        self.heartbeat("idle")
+        maintainer = Thread(target=_maintenance, args=(self.stop,), name="worker-maintenance", daemon=True)
+        maintainer.start()
+        last_idle = time.monotonic()
+        LOGGER.info("Worker %s đã khởi động.", self.id)
+        try:
+            while not self.shutdown_requested():
+                try:
+                    with _resource_slot(_stage_slots(self.resources or {})) as connection:
+                        assignment = self.claim() if connection is not None else None
+                        if assignment is not None:
+                            kind, item, claim_id = assignment
+                            self.last_kind = kind
+                            if kind == "stage":
+                                self.preferred_job = item["id"]
+                            scope = "job" if kind == "stage" else "preview"
+                            with _named_lock(connection, scope, item["id"]) as acquired:
+                                if not acquired:
+                                    self.settle_exit(kind, item, claim_id, "locked")
+                                else:
+                                    self.watch(connection, kind, item, claim_id)
+                            self.heartbeat("idle")
+                            last_idle = time.monotonic()
+                            continue
+                    if time.monotonic() - last_idle >= HEARTBEAT_SECONDS:
+                        self.heartbeat("idle")
+                        last_idle = time.monotonic()
+                except DB_ERRORS as error:
+                    LOGGER.warning("MySQL chưa sẵn sàng cho worker: %s", type(error).__name__)
+                    self.stop.wait(2)
+                self.stop.wait(0.5)
+        finally:
+            self.stop.set()
+            maintainer.join(timeout=2)
+            try:
+                self.heartbeat("stopped")
+            except DB_ERRORS:
+                pass
 
 
-@inspect_command()
-def video_resources(state):
-    from .system import resource_status
+def main():
+    multiprocessing.freeze_support()
+    from .runtime_logs import configure_log
 
-    consumer = state.consumer
-    return {
-        "resources": resource_status(),
-        "active": len(state.tset(worker_state.active_requests)),
-        "concurrency": consumer.pool.limit,
-        "queues": [queue.name for queue in consumer.task_consumer.queues],
-        "server_slots": _stage_slots(),
-        "prefetch": consumer.initial_prefetch_count,
-    }
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    ensure_storage()
+    configure_log("worker")
+    worker = Worker()
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), worker.request_stop)
+    worker.run()
+
+
+if __name__ == "__main__":
+    main()

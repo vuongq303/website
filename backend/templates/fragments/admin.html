@@ -1,0 +1,58 @@
+{% from 'macros.html' import gb, heading, icon, seconds, state %}
+{% macro metric(symbol, title, value, detail) %}
+  <section class="card metric">
+    {{ heading(symbol,title) }}
+    <strong class="metric-value">{{ '%g'|format(value) ~ '%' if value is number else '—' }}</strong>
+    {% if value is number %}<progress max="100" value="{{ value }}" aria-label="{{ title }}"></progress>{% endif %}
+    {% if detail %}<small>{{ detail }}</small>{% endif %}
+  </section>
+{% endmacro %}
+{% macro job_queue(graphic,title,jobs) %}
+  <section class="card">
+    {% call heading(graphic,title) %}<span class="state-pill">{{ jobs|length }}</span>{% endcall %}
+    {% if jobs %}
+      <ul class="system-list admin-jobs">{% for job in jobs %}
+        <li><strong title="{{ job.name or job.id }}">{{ job.name or job.id }}</strong><span>{{ '#' ~ job.queue_position if job.queue_position else seconds(job.elapsed_seconds) }}</span>{{ state(job.state) }}</li>
+      {% endfor %}</ul>
+    {% else %}<p class="empty-message">Không có tác vụ.</p>{% endif %}
+  </section>
+{% endmacro %}
+{% set resources = resources or {} %}
+{% set gpu = resources.gpu or {} %}
+{% set cpu = resources.cpu or {} %}
+{% set ram = resources.memory or {} %}
+{% set disk = resources.disk or {} %}
+{% set gpu_first = gpu.devices[0] if gpu.devices else {} %}
+{% set statuses = {'ready':'Sẵn sàng','available':'Sẵn sàng','installed':'Đã cài','missing':'Chưa cài','unavailable':'Chưa sẵn sàng','disabled':'Đã tắt','offline':'Ngoại tuyến','online':'Đang hoạt động','unknown':'Chưa xác định'} %}
+<div id="admin-resources" hx-get="/fragments/admin" hx-trigger="every 10s" hx-swap="outerHTML">
+  <div class="metric-grid">
+    {{ metric('cpu','CPU',cpu.usage_percent,cpu.logical_cores ~ ' luồng logic' if cpu.logical_cores else '') }}
+    {{ metric('server','RAM',ram.usage_percent,gb(ram.used_bytes) ~ ' / ' ~ gb(ram.total_bytes)) }}
+    {{ metric('disk','Ổ đĩa',disk.usage_percent,gb(disk.free_bytes) ~ ' còn trống') }}
+    {{ metric('activity','GPU',gpu_first.usage_percent,gpu_first.name or gpu.name if gpu.available else 'Không có GPU NVIDIA sẵn sàng') }}
+  </div>
+  <div class="admin-grid">
+    <section class="card">
+      {{ heading('cpu','Thiết bị GPU') }}
+      {% if gpu.devices %}
+        <ul class="system-list gpu-list">{% for device in gpu.devices %}
+          <li><div><strong>{{ device.name }}</strong><small>VRAM {{ gb(device.memory_used_bytes) }} / {{ gb(device.memory_total_bytes) }}</small></div><span>{{ '%g%%'|format(device.usage_percent) if device.usage_percent is number else '—' }}</span><span>{{ '%g °C'|format(device.temperature_c) if device.temperature_c is number else '—' }}</span></li>
+        {% endfor %}</ul>
+      {% else %}<p class="empty-message">Máy chủ không có GPU NVIDIA sẵn sàng.</p>{% endif %}
+    </section>
+    <section class="card">
+      {{ heading('server','Python Worker') }}
+      {% if resources.workers %}
+        <ul class="system-list admin-jobs">{% for worker in resources.workers %}
+          <li><strong title="{{ worker.name }}">{{ worker.name }}</strong><span>{{ statuses.get(worker.status,worker.status or 'Chưa xác định') }}</span>{% if worker.active is number %}<span>{{ worker.active }} đang chạy</span>{% endif %}</li>
+        {% endfor %}</ul>
+      {% else %}<p class="empty-message">Chưa thấy worker kết nối.</p>{% endif %}
+    </section>
+    {{ job_queue('activity','Tác vụ đang chạy',resources.running or []) }}
+    {{ job_queue('clock','Tác vụ đang chờ',resources.queued or []) }}
+    <section class="card span-grid">
+      {% call heading('sparkles','Mô hình AI') %}<a href="/admin/models" class="button quiet compact">Cấu hình</a>{% endcall %}
+      {% include 'fragments/model_list.html' %}
+    </section>
+  </div>
+</div>

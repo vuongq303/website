@@ -1,0 +1,22 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import heading, icon %}
+{% set page_key = 'models' %}
+{% set page_title = 'Mô hình AI' %}
+{% block content %}
+<div class="page-heading"><div><h1>Cấu hình mô hình AI</h1><p>Lựa chọn này áp dụng cho các tác vụ mới.</p></div></div>
+<section class="card preferences-card">
+  {{ heading('settings','Lựa chọn mô hình') }}
+  <form method="post" action="/admin/models" class="model-form">
+    {% if saved %}<p class="success-line" role="status">Đã lưu cấu hình mô hình.</p>{% endif %}
+    {% if error %}<p class="error-line" role="alert">{{ error }}</p>{% endif %}
+    <label class="field" for="whisper-model"><span>Mô hình Faster-Whisper</span><input type="text" id="whisper-model" name="whisper_model" maxlength="64" placeholder="Mặc định của máy chủ" value="{{ model_settings.whisper_model or '' }}"></label>
+    <label class="field" for="ollama-model"><span>Mô hình Ollama</span><input type="text" id="ollama-model" name="ollama_model" maxlength="120" placeholder="Mặc định của máy chủ" value="{{ model_settings.ollama_model or '' }}"></label>
+    <p class="job-notice">Để trống để dùng cấu hình máy chủ. Mô hình cần được tải xuống trước khi xử lý.</p>
+    <button type="submit" class="button primary">{{ icon('settings',16) }} Lưu cấu hình</button>
+  </form>
+</section>
+<section class="card jobs-card">
+  {{ heading('activity','Trạng thái mô hình') }}
+  {% include 'fragments/model_list.html' %}
+</section>
+{% endblock %}

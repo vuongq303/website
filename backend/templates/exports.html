@@ -1,0 +1,12 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import heading %}
+{% set page_key = 'exports' %}
+{% set page_title = 'Tệp đã xuất' %}
+{% block content %}
+<div class="page-heading"><div><h1>Tệp đã xuất</h1><p>Tải video đã lồng tiếng và phụ đề của từng dự án.</p></div></div>
+<section class="card jobs-card" data-feed-jobs>
+  {{ heading('download','Video và phụ đề') }}
+  <p class="feed-note" data-feed-note hidden role="status">Đang kết nối lại với hàng đợi.</p>
+  {% with view='exports' %}{% include 'fragments/job_list.html' %}{% endwith %}
+</section>
+{% endblock %}

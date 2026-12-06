@@ -1,0 +1,20 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import brand, icon %}
+{% set page_title = 'Tạo tài khoản' if register else 'Đăng nhập' %}
+{% block guest %}
+<main class="auth-page">
+  <section class="auth-panel">
+    {{ brand() }}
+    <h1>{{ page_title }}</h1>
+    <p>{{ 'Đăng ký để quản lý video và bản dịch của bạn.' if register else 'Mở không gian làm việc và các video của bạn.' }}</p>
+    {% if error %}<p class="error-line" role="alert">{{ error }}</p>{% endif %}
+    <form class="auth-form" method="post" action="{{ '/register' if register else '/login' }}">
+      <label><span>Email</span><input type="email" name="email" value="{{ email|default('') }}" autocomplete="email" maxlength="254" required></label>
+      <label><span>Mật khẩu</span><input type="password" name="password" autocomplete="{{ 'new-password' if register else 'current-password' }}" maxlength="256"{% if register %} minlength="12"{% endif %} required></label>
+      {% if register %}<p class="auth-hint">Dùng mật khẩu có ít nhất 12 ký tự.</p>{% endif %}
+      <button class="button primary" type="submit">{{ page_title }} {{ icon('chevron',16) }}</button>
+    </form>
+    <p class="auth-switch">{{ 'Đã có tài khoản?' if register else 'Chưa có tài khoản?' }} <a href="{{ '/login' if register else '/register' }}">{{ 'Đăng nhập' if register else 'Đăng ký' }}</a></p>
+  </section>
+</main>
+{% endblock %}

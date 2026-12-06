@@ -1,0 +1,12 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import heading %}
+{% set page_key = 'queue' %}
+{% set page_title = 'Hàng đợi' %}
+{% block content %}
+<div class="page-heading"><div><h1>Hàng đợi xử lý</h1><p>Các tác vụ tiếp tục chạy trên máy chủ khi bạn đóng trang.</p></div></div>
+<section class="card jobs-card" data-feed-jobs>
+  {{ heading('queue','Tác vụ trong hàng đợi') }}
+  <p class="feed-note" data-feed-note hidden role="status">Đang kết nối lại với hàng đợi.</p>
+  {% with view='queue' %}{% include 'fragments/job_list.html' %}{% endwith %}
+</section>
+{% endblock %}

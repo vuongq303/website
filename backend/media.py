@@ -17,7 +17,7 @@ import unicodedata
 from pathlib import Path
 from typing import Callable, Iterable
 
-from .system import FFMPEG, FFPROBE, ROOT, bandit_assets
+from .system import CREATE_NO_WINDOW, FFMPEG, FFPROBE, ROOT, bandit_assets, prepare_cuda_dlls, stop_subprocess
 
 Check = Callable[[], None]
 Progress = Callable[[float], None]
@@ -26,7 +26,6 @@ RATE = 48000
 CHANNELS = 2
 STEMS = ("dialogue", "music", "effects")
 _FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,wav,mp3"
-_CREATE_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 class MediaError(RuntimeError):
@@ -55,7 +54,7 @@ def _run(
         proc = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
-            cwd=cwd, creationflags=_CREATE_FLAGS,
+            cwd=cwd, creationflags=CREATE_NO_WINDOW,
         )
     except OSError as exc:
         raise MediaError(f"Không thể khởi động {Path(command[0]).name}: {exc}") from exc
@@ -108,9 +107,7 @@ def _run(
             raise MediaError(f"{Path(command[0]).name}: {detail}")
     finally:
         finished.set()
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+        stop_subprocess(proc)
         reader.join(timeout=1)
 
 
@@ -132,8 +129,8 @@ def _probe(path: Path) -> dict:
         result = subprocess.run(
             [FFPROBE, "-v", "error", "-show_streams", "-show_format",
              "-of", "json", *_ffmpeg_input(path)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=60, creationflags=_CREATE_FLAGS,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=60, creationflags=CREATE_NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise MediaError(f"Không thể chạy FFprobe: {exc}") from exc
@@ -431,6 +428,7 @@ def _load_bandit(source: Path, checkpoint: Path, device: str):
 def _bandit_inference(
     source: Path, checkpoint: Path, mixture: Path, job_dir: Path, cache: Path, device: str,
 ) -> None:
+    prepare_cuda_dlls()
     import torch
 
     actual_device = "cuda" if device != "cpu" and torch.cuda.is_available() else "cpu"

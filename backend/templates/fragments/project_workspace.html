@@ -1,0 +1,139 @@
+{% from 'macros.html' import heading, icon, seconds, tracks_select %}
+{% set opts = job.options or {} %}
+{% set metadata = job.metadata or {} %}
+{% set tracks = metadata.audio_tracks or [] %}
+{% set levels = opts.levels or {} %}
+{% set draft = job.state == 'draft' %}
+{% set editable = job.state in ('review','completed') %}
+<div id="project-workspace" data-workspace data-state="{{ job.state }}" data-files="{{ job.files|dictsort|map(attribute=0)|join(',') }}" data-width="{{ metadata.width or '' }}" data-tracks="{{ tracks|length }}" hx-get="/projects/{{ job.id }}/workspace{% if section %}?section={{ section }}{% endif %}" hx-trigger="workspace-changed from:body" hx-swap="outerHTML">
+  <div class="workspace-grid">
+    <section class="card source-card" id="preview">
+      {{ heading('film','Video nguồn') }}
+      <div class="video-frame">
+        {% if job.files.source %}
+          <video src="{{ job.files.source }}" controls preload="metadata" aria-label="Video nguồn" data-source-video></video>
+        {% else %}
+          <div class="missing-video">{{ icon('film',35) }}<p>{{ 'Chưa có video để xem trước.' if job.state in ('failed','cancelled') else 'Máy chủ đang kiểm tra định dạng và đường âm thanh.' }}</p></div>
+        {% endif %}
+      </div>
+      <p class="job-notice" data-video-error hidden>Trình duyệt không hỗ trợ tệp này. Hãy tải tệp để mở trên máy.</p>
+      {% if metadata.width %}
+      <div class="source-meta">
+        <span class="source-file-icon">{{ icon('film',19) }}</span>
+        <div><strong title="{{ job.name }}">{{ job.name }}</strong><p>{{ seconds(metadata.duration) }} · {{ metadata.width }} × {{ metadata.height }}{% if metadata.fps %} · {{ metadata.fps|round(2) }} FPS{% endif %}</p></div>
+        {% if job.files.source %}<a class="icon-button" href="{{ job.files.source }}?download=1" aria-label="Tải video nguồn" title="Tải video nguồn">{{ icon('download') }}</a>{% endif %}
+      </div>
+      {% endif %}
+    </section>
+    <section class="card settings-card">
+      {{ heading('settings','Cấu hình xử lý') }}
+      <form class="settings-form" data-start-form>
+        <div class="settings-content">
+          <label class="field" for="source-language">
+            <span>Ngôn ngữ gốc</span>
+            <div class="select-wrap select-icon">
+              {{ icon('language',16) }}
+              <select id="source-language" name="language"{% if not draft %} disabled{% endif %}>
+                {% for value, label in [('auto','Tự động nhận diện'),('en','Tiếng Anh'),('zh','Tiếng Trung'),('ja','Tiếng Nhật'),('ko','Tiếng Hàn'),('fr','Tiếng Pháp'),('de','Tiếng Đức'),('es','Tiếng Tây Ban Nha'),('ru','Tiếng Nga'),('th','Tiếng Thái'),('id','Tiếng Indonesia'),('vi','Tiếng Việt')] %}
+                  <option value="{{ value }}"{% if opts.language == value %} selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+              </select>
+              {{ icon('down',15,'select-chevron') }}
+            </div>
+          </label>
+          <div class="field"><span>Ngôn ngữ đích</span><div class="read-only"><span class="vn-flag" aria-hidden="true">★</span> Tiếng Việt</div></div>
+          {{ tracks_select('audio_stream','Đường âm thanh nguồn',tracks,opts.audio_stream,not draft) }}
+          <label class="checkbox-row"><input type="checkbox" name="review"{% if opts.review is not defined or opts.review %} checked{% endif %}{% if not draft %} disabled{% endif %}><span>Dừng để duyệt bản dịch</span></label>
+          <details class="advanced-settings">
+            <summary>{{ icon('settings',15) }} Tùy chọn nâng cao</summary>
+            <div class="advanced-fields">
+              <label class="field" for="device"><span>Thiết bị xử lý</span>
+                <div class="select-wrap"><select id="device" name="device"{% if not draft %} disabled{% endif %}>
+                  <option value="auto">Tự động</option>
+                  <option value="cpu"{% if opts.device == 'cpu' %} selected{% endif %}>CPU</option>
+                  <option value="cuda"{% if opts.device == 'cuda' %} selected{% endif %}{% if not health.gpu.available %} disabled{% endif %}>GPU NVIDIA (CUDA)</option>
+                </select>{{ icon('down',15,'select-chevron') }}</div>
+              </label>
+              <label class="field" for="separation"><span>Tách lời thoại, nhạc và hiệu ứng</span>
+                <div class="select-wrap"><select id="separation" name="separation"{% if not draft %} disabled{% endif %}>
+                  <option value="auto">Tự động</option>
+                  <option value="tracks"{% if opts.separation == 'tracks' %} selected{% endif %}>Dùng các đường âm thanh đã chọn</option>
+                  <option value="bandit"{% if opts.separation == 'bandit' %} selected{% endif %}{% if not health.separation %} disabled{% endif %}>Mô hình BandIt</option>
+                  <option value="none"{% if opts.separation == 'none' %} selected{% endif %}>Chỉ dùng đường âm thanh thoại</option>
+                </select>{{ icon('down',15,'select-chevron') }}</div>
+              </label>
+              {{ tracks_select('dialogue_stream','Lời thoại gốc',tracks,opts.dialogue_stream,not draft) }}
+              {{ tracks_select('music_stream','Nhạc nền',tracks,opts.music_stream,not draft) }}
+              {{ tracks_select('effects_stream','Hiệu ứng và môi trường',tracks,opts.effects_stream,not draft) }}
+              <label class="checkbox-row"><input type="checkbox" name="diarize"{% if opts.diarize %} checked{% endif %}{% if not draft or not health.diarization %} disabled{% endif %}><span>Tự động phân biệt người nói</span></label>
+              {% if not health.diarization %}<p class="field-note">Cần cài mô hình phân biệt người nói để bật tùy chọn này.</p>{% endif %}
+            </div>
+          </details>
+        </div>
+        {% if draft %}<button class="button primary start-button" type="submit">{{ icon('sparkles') }} Bắt đầu xử lý</button>{% endif %}
+      </form>
+    </section>
+  </div>
+  {% if draft or job.files.dialogue or job.files.music or job.files.effects or job.files.translated %}
+    <section class="card mixer-card" id="audio" data-mixer>
+      {% call heading('wave','Bộ trộn âm thanh') %}
+        {% if job.files.mixed %}<button class="button quiet compact" type="button" data-listen="{{ job.files.mixed }}" data-listen-name="Tệp âm thanh đã trộn" aria-pressed="false">{{ icon('headphone',16) }} Nghe tệp đã trộn</button>{% endif %}
+      {% endcall %}
+      <div class="mixer-rows">
+        {% for key, name, graphic, default in [('dialogue','Lời thoại gốc','wave',0),('music','Nhạc nền','wave',100),('effects','Hiệu ứng môi trường','wave',100),('translated','Lời thoại tiếng Việt','language',100)] %}
+          {% set level = levels[key]|default(default)|int %}
+          <div class="mixer-row{% if not job.files[key] %} unavailable-track{% endif %}">
+            <span class="track-icon">{{ icon(graphic,18) }}</span>
+            <div class="track-name"><strong>{{ name }}</strong>{% if not job.files[key] %}<small>Chưa có đường âm thanh</small>{% endif %}</div>
+            <button type="button" class="icon-button" data-mute="{{ key }}" data-track-name="{{ name }}" aria-label="{{ 'Tắt' if level else 'Bật' }} tiếng {{ name }} khi xuất" aria-pressed="{{ 'false' if level else 'true' }}">{{ icon('wave',16) }}</button>
+            <input type="range" min="0" max="150" value="{{ level }}" data-level="{{ key }}" aria-label="Âm lượng {{ name }}" style="--slider-value:{{ level / 1.5 }}%">
+            <output data-level-output="{{ key }}">{{ level }}%</output>
+            {% if job.files[key] %}
+              <button type="button" class="icon-button" data-listen="{{ job.files[key] }}" data-listen-name="{{ name }}" aria-label="Nghe riêng {{ name }}" aria-pressed="false" title="Nghe riêng">{{ icon('headphone') }}</button>
+              <a class="icon-button" href="{{ job.files[key] }}?download=1" aria-label="Tải {{ name }}" title="Tải tệp WAV">{{ icon('download') }}</a>
+            {% else %}
+              <button type="button" class="icon-button" disabled aria-label="Chưa có {{ name }}">{{ icon('headphone') }}</button><span></span>
+            {% endif %}
+          </div>
+        {% endfor %}
+      </div>
+      <audio class="mixer-audio" controls preload="none" hidden></audio>
+    </section>
+  {% endif %}
+  {% if editable and timeline %}
+    {% include 'fragments/timeline.html' %}
+  {% elif section in ('timeline','speakers','voices') %}
+    <div class="card timeline-card"><p class="empty-message">Lời thoại, nhân vật và giọng đọc sẽ xuất hiện sau khi có bản dịch.</p></div>
+  {% endif %}
+  {% if editable %}
+    <section class="card export-card">
+      {{ heading('download','Xuất video') }}
+      {% if job.files.output %}
+        <details class="preview-export">
+          <summary>Xem trước video đã lồng tiếng</summary>
+          <div class="video-frame"><video src="{{ job.files.output }}" controls preload="none" aria-label="Video đã lồng tiếng"></video></div>
+        </details>
+      {% endif %}
+      <form data-export-form>
+        <div class="export-fields">
+          <label class="field" for="format"><span>Định dạng video</span>
+            <div class="select-wrap"><select id="format" name="format"><option value="mp4">MP4</option><option value="mkv"{% if opts.format == 'mkv' %} selected{% endif %}>MKV</option></select>{{ icon('down',15,'select-chevron') }}</div>
+          </label>
+          <label class="field" for="subtitles"><span>Phụ đề</span>
+            <div class="select-wrap"><select id="subtitles" name="subtitle_mode">
+              <option value="sidecar">Tệp phụ đề rời</option>
+              <option value="soft"{% if opts.subtitle_mode == 'soft' %} selected{% endif %}>Đính kèm, bật tắt được</option>
+              <option value="burn"{% if opts.subtitle_mode == 'burn' %} selected{% endif %}>Gắn vào hình ảnh</option>
+              <option value="none"{% if opts.subtitle_mode == 'none' %} selected{% endif %}>Không dùng phụ đề</option>
+            </select>{{ icon('down',15,'select-chevron') }}</div>
+          </label>
+          <label class="checkbox-row"><input type="checkbox" name="keep_original"{% if opts.keep_original %} checked{% endif %}> <span>Giữ thêm đường âm thanh gốc</span></label>
+        </div>
+        <div class="action-row">
+          <button class="button primary" type="submit">{{ icon('sparkles') }} {{ 'Lồng tiếng và xuất video' if job.state == 'review' else 'Xuất lại video' }}</button>
+          {% for key, label in [('output','Tải xuống video'),('srt','SRT'),('vtt','VTT'),('ass','ASS')] %}{% if job.files[key] %}<a class="button {{ 'secondary' if key == 'output' else 'quiet' }}" href="{{ job.files[key] }}?download=1">{{ icon('download',16) }} {{ label }}</a>{% endif %}{% endfor %}
+        </div>
+      </form>
+    </section>
+  {% endif %}
+</div>

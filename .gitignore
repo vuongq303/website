@@ -6,6 +6,5 @@ __pycache__/
 data/
 models/
 backups/
-certs/
-frontend/node_modules/
-frontend/dist/
+logs/
+.runtime/

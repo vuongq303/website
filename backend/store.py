@@ -3,13 +3,18 @@
 import hashlib
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
+from functools import cached_property
+from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
-import pymysql
-from pymysql.cursors import DictCursor
+from sqlalchemy import create_engine, event
+from sqlalchemy.engine import URL
+from sqlalchemy.exc import DBAPIError
+
+from .db_models import create_statement, schema_migrations
 
 
 def timestamp():
@@ -20,115 +25,14 @@ class QuotaExceeded(ValueError):
     """The account has insufficient space to reserve an upload."""
 
 
-_SCHEMA = (
-    """
-    CREATE TABLE IF NOT EXISTS users (
-        id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-        email VARCHAR(254) COLLATE utf8mb4_bin NOT NULL UNIQUE,
-        password_hash VARCHAR(255) NOT NULL,
-        role ENUM('admin', 'user') NOT NULL,
-        quota_bytes BIGINT NOT NULL CHECK (quota_bytes > 0),
-        created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS sessions (
-        token_hash BINARY(32) PRIMARY KEY,
-        user_id BIGINT UNSIGNED NOT NULL,
-        expires_at DATETIME(6) NOT NULL,
-        INDEX sessions_expiry (expires_at),
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS jobs (
-        id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
-        owner_id BIGINT UNSIGNED NOT NULL,
-        name TEXT NOT NULL,
-        source_name VARCHAR(255) NOT NULL,
-        state VARCHAR(24) NOT NULL,
-        stage VARCHAR(32) NOT NULL DEFAULT '',
-        progress DOUBLE NOT NULL DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),
-        processed_seconds DOUBLE NOT NULL DEFAULT 0 CHECK (processed_seconds >= 0),
-        message TEXT NOT NULL,
-        error TEXT,
-        options JSON NOT NULL DEFAULT (JSON_OBJECT()),
-        metadata JSON NOT NULL DEFAULT (JSON_OBJECT()),
-        result JSON NOT NULL DEFAULT (JSON_OBJECT()),
-        created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-        updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-        queued_at DATETIME(6),
-        started_at DATETIME(6),
-        elapsed_seconds DOUBLE NOT NULL DEFAULT 0,
-        stage_started_at DATETIME(6),
-        control ENUM('pause', 'cancel'),
-        INDEX jobs_queue (state, queued_at, id),
-        INDEX jobs_owner (owner_id, created_at DESC, id),
-        FOREIGN KEY (owner_id) REFERENCES users(id)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS uploads (
-        id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
-        owner_id BIGINT UNSIGNED NOT NULL,
-        source_name TEXT NOT NULL,
-        size BIGINT NOT NULL CHECK (size > 0),
-        `offset` BIGINT NOT NULL DEFAULT 0,
-        state ENUM('receiving', 'finalized', 'cancelled', 'expired') NOT NULL,
-        job_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin UNIQUE,
-        created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-        updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-        CHECK (`offset` BETWEEN 0 AND size),
-        INDEX uploads_owner (owner_id, state),
-        INDEX uploads_expiry (state, updated_at),
-        FOREIGN KEY (owner_id) REFERENCES users(id),
-        FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE SET NULL
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS logs (
-        seq BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-        job_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-        time DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-        message TEXT NOT NULL,
-        INDEX logs_job (job_id, seq),
-        FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS job_stages (
-        job_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-        generation VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-        stage VARCHAR(32) NOT NULL,
-        stage_index INT UNSIGNED NOT NULL,
-        state ENUM('pending', 'running', 'completed', 'paused', 'cancelled', 'failed') NOT NULL,
-        active_slot TINYINT AS (CASE WHEN state IN ('pending', 'running') THEN 1 END) STORED,
-        attempt INT UNSIGNED NOT NULL DEFAULT 0,
-        claim_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin,
-        lease_until DATETIME(6),
-        dispatch_after DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-        result JSON NOT NULL DEFAULT (JSON_OBJECT()),
-        message TEXT NOT NULL DEFAULT (''),
-        error TEXT,
-        created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-        updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-        started_at DATETIME(6),
-        finished_at DATETIME(6),
-        PRIMARY KEY (job_id, generation, stage_index),
-        UNIQUE (job_id, generation, stage),
-        UNIQUE (job_id, active_slot),
-        INDEX job_stages_dispatch (state, dispatch_after),
-        INDEX job_stages_lease (state, lease_until),
-        FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-    """,
-)
+_MIGRATIONS = Path(__file__).resolve().parent.parent / "database" / "migrations"
 
 _JOB_FIELDS = {
     "name", "state", "stage", "progress", "processed_seconds", "message", "error",
     "options", "metadata", "result", "queued_at", "started_at", "elapsed_seconds", "stage_started_at", "control",
 }
-_JSON_FIELDS = {"options", "metadata", "result"}
+_JSON_FIELDS = {"options", "metadata", "result", "resources", "payload"}
+_JOB_JSON_FIELDS = {"options", "metadata", "result"}
 _CONTROLS = {
     "pause": ("paused", "Đã tạm dừng. Có thể tiếp tục từ dữ liệu đã lưu."),
     "cancel": ("cancelled", "Đã hủy tác vụ."),
@@ -172,74 +76,145 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
+class _Result:
+    def __init__(self, result):
+        self.result = result
+
+    @property
+    def rowcount(self):
+        return self.result.rowcount
+
+    @property
+    def lastrowid(self):
+        return self.result.lastrowid
+
+    def fetchone(self):
+        row = self.result.mappings().fetchone()
+        return dict(row) if row is not None else None
+
+    def fetchall(self):
+        return list(self)
+
+    def __iter__(self):
+        return (dict(row) for row in self.result.mappings())
+
+
 class _Connection:
     def __init__(self, connection):
         self.connection = connection
 
     def execute(self, query, params=()):
-        cursor = self.connection.cursor()
-        cursor.execute(query, params)
-        return cursor
+        try:
+            return _Result(self.connection.exec_driver_sql(query, tuple(params)))
+        except DBAPIError as error:
+            raise error.orig from error
+
+    def executemany(self, query, parameters):
+        if parameters:
+            try:
+                self.connection.exec_driver_sql(query, parameters)
+            except DBAPIError as error:
+                raise error.orig from error
 
     def commit(self):
         self.connection.commit()
 
+    def get_lock(self, name, timeout=0):
+        return self.execute("SELECT GET_LOCK(%s, %s) AS acquired", (name, timeout)).fetchone()["acquired"] == 1
+
+    def release_lock(self, name):
+        self.execute("SELECT RELEASE_LOCK(%s)", (name,)).fetchone()
+
+    @contextmanager
+    def advisory_lock(self, name, timeout=0):
+        acquired = self.get_lock(name, timeout=timeout)
+        try:
+            yield acquired
+        finally:
+            if acquired and not self.connection.invalidated:
+                self.release_lock(name)
+
 
 class Store:
     def __init__(self, dsn=None):
-        self.dsn = dsn or os.getenv("DATABASE_URL")
+        self.dsn = dsn
 
-    @contextmanager
-    def connect(self):
-        if self.dsn:
-            url = urlsplit(self.dsn)
+    @cached_property
+    def engine(self):
+        dsn = self.dsn or os.getenv("DATABASE_URL")
+        if dsn:
+            url = urlsplit(dsn)
             if url.scheme not in {"mysql", "mysql+pymysql"} or not url.hostname or not url.path.strip("/"):
                 raise ValueError("DATABASE_URL phải có dạng mysql://user:password@host:port/database.")
             settings = {
                 "host": url.hostname, "port": url.port or 3306, "database": unquote(url.path.lstrip("/")),
-                "user": unquote(url.username or ""), "password": unquote(url.password or ""),
+                "username": unquote(url.username or ""), "password": unquote(url.password or ""),
             }
         else:
             settings = {
                 "host": os.getenv("MYSQL_HOST", "127.0.0.1"), "port": int(os.getenv("MYSQL_PORT", "3306")),
-                "database": os.getenv("MYSQL_DATABASE", "vietdub"), "user": os.getenv("MYSQL_USER", "vietdub"),
+                "database": os.getenv("MYSQL_DATABASE", "vietdub"), "username": os.getenv("MYSQL_USER", "vietdub"),
                 "password": os.getenv("MYSQL_PASSWORD", ""),
             }
+        connect_args = {"connect_timeout": 5, "binary_prefix": True}
         if ssl_ca := os.getenv("MYSQL_SSL_CA"):
-            settings.update(ssl_ca=ssl_ca, ssl_verify_cert=True, ssl_verify_identity=True)
-        connection = pymysql.connect(
-            **settings, charset="utf8mb4", cursorclass=DictCursor, binary_prefix=True, connect_timeout=5,
-            autocommit=False, init_command="SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            connect_args.update(ssl_ca=ssl_ca, ssl_verify_cert=True, ssl_verify_identity=True)
+        engine = create_engine(
+            URL.create("mysql+pymysql", **settings, query={"charset": "utf8mb4"}),
+            connect_args=connect_args, isolation_level="READ COMMITTED", pool_pre_ping=True,
+            pool_size=int(os.getenv("MYSQL_POOL_SIZE", "5")), max_overflow=int(os.getenv("MYSQL_MAX_OVERFLOW", "10")),
+            pool_timeout=30, pool_recycle=1800, pool_reset_on_return=None,
         )
-        db = _Connection(connection)
+
+        @event.listens_for(engine, "connect")
+        def set_session_timezone(connection, _record):
+            with connection.cursor() as cursor:
+                cursor.execute("SET time_zone = '+00:00'")
+
+        @event.listens_for(engine, "reset")
+        def reset_connection(connection, _record, state):
+            if not state.terminate_only:
+                connection.rollback()
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT RELEASE_ALL_LOCKS()")
+                    cursor.fetchone()
+                connection.rollback()
+
+        return engine
+
+    @contextmanager
+    def connect(self):
         try:
-            db.execute("SET time_zone = '+00:00'")
-            yield db
-            connection.commit()
-        except BaseException:
-            if connection.open:
-                try:
-                    connection.rollback()
-                except pymysql.Error:
-                    # A lost connection already ends the transaction on the server.
-                    pass
-            raise
-        finally:
-            if connection.open:
-                connection.close()
+            with self.engine.connect() as connection:
+                yield _Connection(connection)
+                connection.commit()
+        except DBAPIError as error:
+            raise error.orig from error
 
     def initialize(self):
         with self.connect() as db:
-            # API, worker, and scheduler may start together on a fresh database.
-            database = db.execute("SELECT DATABASE() AS name").fetchone()["name"]
-            lock = "vietdub:schema:" + hashlib.sha256(database.encode()).hexdigest()[:32]
-            if db.execute("SELECT GET_LOCK(%s, 30) AS acquired", (lock,)).fetchone()["acquired"] != 1:
-                raise RuntimeError("Không thể khóa MySQL để khởi tạo bảng dữ liệu.")
-            try:
-                for statement in _SCHEMA:
-                    db.execute(statement)
-            finally:
-                db.execute("SELECT RELEASE_LOCK(%s)", (lock,))
+            server = db.execute("SELECT DATABASE() AS name, VERSION() AS version").fetchone()
+            version = server["version"]
+            version_numbers = tuple(int(value) for value in version.split("-", 1)[0].split(".")[:3])
+            if "mariadb" in version.lower() or version_numbers < (8, 0, 16):
+                raise RuntimeError("Cần MySQL chính thức phiên bản 8.0.16 trở lên.")
+            lock = "vietdub:schema:" + hashlib.sha256(server["name"].encode()).hexdigest()[:32]
+            with db.advisory_lock(lock, timeout=30) as acquired:
+                if not acquired:
+                    raise RuntimeError("Không thể khóa MySQL để khởi tạo bảng dữ liệu.")
+                db.execute(create_statement(schema_migrations))
+                applied = {row["version"] for row in db.execute("SELECT version FROM schema_migrations")}
+                migration_files = sorted(_MIGRATIONS.glob("[0-9][0-9][0-9][0-9]_*.sql"))
+                if not migration_files:
+                    raise RuntimeError("Thiếu các tệp migration của MySQL.")
+                for path in migration_files:
+                    number = int(path.name.split("_", 1)[0])
+                    if number not in applied:
+                        # Each plain SQL statement ends with a semicolon at the end of a line.
+                        for statement in path.read_text(encoding="utf-8").split(";\n"):
+                            if statement.strip():
+                                db.execute(statement.strip())
+                        db.commit()
 
     @staticmethod
     def add_log(db, job_id, message):
@@ -255,7 +230,7 @@ class Store:
             query += " FOR UPDATE"
         row = db.execute(query, params).fetchone()
         if row is not None:
-            for key in _JSON_FIELDS:
+            for key in _JOB_JSON_FIELDS:
                 row[key] = json.loads(row[key])
         return row
 
@@ -449,6 +424,9 @@ class Store:
             (job_id, upload["owner_id"], upload["source_name"], source_name, message),
         )
         self._insert_stage(db, job_id, "probe", 0)
+        self.save_files(job_id, [{
+            "kind": "source", "storage": "originals", "filename": source_name, "size_bytes": upload["size"],
+        }], db=db)
         db.execute(
             "UPDATE uploads SET state = 'finalized', job_id = %s, updated_at = NOW(6) WHERE id = %s",
             (job_id, upload["id"]),
@@ -507,52 +485,69 @@ class Store:
             )
             return [_record(row) for row in rows]
 
-    def reserve_dispatches(self, *, limit=100, delay_seconds=20):
+    def claim_next_stage(self, worker_id, claim_id, *, lease_seconds=120, preferred_job_id=None):
         with self.connect() as db:
-            # The dispatch index lets LIMIT stop locking once this batch is full.
-            rows = db.execute(
-                """SELECT s.* FROM job_stages s FORCE INDEX (job_stages_dispatch)
-                   WHERE s.state = 'pending' AND s.dispatch_after <= NOW(6)
-                     AND EXISTS (SELECT 1 FROM jobs j WHERE j.id = s.job_id AND j.state = 'queued')
-                   ORDER BY s.dispatch_after, s.job_id
-                   LIMIT %s FOR UPDATE OF s SKIP LOCKED""",
-                (limit,),
-            ).fetchall()
-            for row in rows:
-                db.execute(
-                    """UPDATE job_stages SET dispatch_after = TIMESTAMPADD(SECOND, %s, NOW(6))
-                       WHERE job_id = %s AND generation = %s AND stage_index = %s""",
-                    (delay_seconds, row["job_id"], row["generation"], row["stage_index"]),
-                )
-            return [_record(row) for row in rows]
+            ready = """ AND EXISTS (SELECT 1 FROM job_stages s
+                       WHERE s.job_id = j.id AND s.state = 'pending' AND s.stage = j.stage
+                         AND s.dispatch_after <= NOW(6))"""
+            selected = None
+            if preferred_job_id:
+                selected = db.execute(
+                    "SELECT j.id FROM jobs j WHERE j.id = %s AND j.state = 'queued'" + ready
+                    + " FOR UPDATE OF j SKIP LOCKED",
+                    (preferred_job_id,),
+                ).fetchone()
+            if not selected:
+                selected = db.execute(
+                    "SELECT j.id FROM jobs j FORCE INDEX (jobs_queue) WHERE j.state = 'queued'" + ready
+                    + " ORDER BY j.queued_at, j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED"
+                ).fetchone()
+            if not selected:
+                return None
+            job = self._job(db, selected["id"])
+            ticket = db.execute(
+                "SELECT generation FROM job_stages WHERE job_id = %s AND stage = %s AND state = 'pending'",
+                (job["id"], job["stage"]),
+            ).fetchone()
+            if not ticket:
+                return None
+            result = self._claim_stage(db, job, job["stage"], ticket["generation"], claim_id, lease_seconds)
+            if result:
+                result["worker_id"] = worker_id
+            return result
 
     def claim_stage(self, job_id, stage, generation, claim_id, *, lease_seconds=120):
         with self.connect() as db:
             job = self._job(db, job_id, lock=True)
-            if not job or job["state"] != "queued" or job["stage"] != stage:
-                return None
-            changed = db.execute(
-                """UPDATE job_stages
-                   SET state = 'running', attempt = attempt + 1, claim_id = %s,
-                       lease_until = TIMESTAMPADD(SECOND, %s, SYSDATE(6)), updated_at = SYSDATE(6),
-                       started_at = SYSDATE(6)
-                   WHERE job_id = %s AND stage = %s AND generation = %s AND state = 'pending'""",
-                (claim_id, lease_seconds, job_id, stage, generation),
-            ).rowcount
-            if not changed:
-                return None
-            db.execute(
-                """UPDATE jobs SET state = 'running', control = NULL, updated_at = SYSDATE(6),
-                       started_at = COALESCE(started_at, SYSDATE(6)), stage_started_at = SYSDATE(6)
-                   WHERE id = %s""",
-                (job_id,),
-            )
-            task = db.execute(
-                "SELECT stage_index, attempt FROM job_stages WHERE job_id = %s AND stage = %s AND generation = %s",
-                (job_id, stage, generation),
-            ).fetchone()
-            self.add_log(db, job_id, f"Bắt đầu công đoạn {stage}.")
-            return {**_job_record(self._job(db, job_id)), **task, "generation": generation}
+            return self._claim_stage(db, job, stage, generation, claim_id, lease_seconds)
+
+    def _claim_stage(self, db, job, stage, generation, claim_id, lease_seconds):
+        if not job or job["state"] != "queued" or job["stage"] != stage:
+            return None
+        job_id = job["id"]
+        changed = db.execute(
+            """UPDATE job_stages
+               SET state = 'running', attempt = attempt + 1, claim_id = %s,
+                   lease_until = TIMESTAMPADD(SECOND, %s, SYSDATE(6)), updated_at = SYSDATE(6),
+                   started_at = SYSDATE(6)
+               WHERE job_id = %s AND stage = %s AND generation = %s AND state = 'pending'
+                 AND dispatch_after <= SYSDATE(6)""",
+            (claim_id, lease_seconds, job_id, stage, generation),
+        ).rowcount
+        if not changed:
+            return None
+        db.execute(
+            """UPDATE jobs SET state = 'running', control = NULL, updated_at = SYSDATE(6),
+                   started_at = COALESCE(started_at, SYSDATE(6)), stage_started_at = SYSDATE(6)
+               WHERE id = %s""",
+            (job_id,),
+        )
+        task = db.execute(
+            "SELECT stage_index, attempt FROM job_stages WHERE job_id = %s AND stage = %s AND generation = %s",
+            (job_id, stage, generation),
+        ).fetchone()
+        self.add_log(db, job_id, f"Bắt đầu công đoạn {stage}.")
+        return {**_job_record(self._job(db, job_id)), **task, "generation": generation}
 
     def heartbeat_stage(self, job_id, stage, generation, claim_id, *, lease_seconds=120):
         with self.connect() as db:
@@ -590,7 +585,7 @@ class Store:
 
     def finish_stage(
         self, job_id, stage, generation, claim_id, *, result=None, next_stage=None,
-        state=None, message=None, error=None, metadata=None,
+        state=None, message=None, error=None, metadata=None, retry_delay=0, timeline=None, files=None,
     ):
         with self.connect() as db:
             job = self._job(db, job_id, lock=True)
@@ -610,9 +605,9 @@ class Store:
                 """UPDATE job_stages
                    SET state = %s, result = %s, message = %s, error = %s,
                        updated_at = NOW(6), finished_at = CASE WHEN %s = 'pending' THEN NULL ELSE NOW(6) END,
-                       claim_id = NULL, lease_until = NULL, dispatch_after = NOW(6)
+                       claim_id = NULL, lease_until = NULL, dispatch_after = TIMESTAMPADD(SECOND, %s, NOW(6))
                    WHERE job_id = %s AND stage = %s AND generation = %s""",
-                (task_state, _json(result or {}), message, error, task_state, job_id, stage, generation),
+                (task_state, _json(result or {}), message, error, task_state, retry_delay, job_id, stage, generation),
             )
             changes = {
                 "state": final_state, "message": message, "error": error, "control": None,
@@ -633,6 +628,10 @@ class Store:
                 changes["progress"] = 100
             elif final_state == "draft":
                 changes.update(progress=0, processed_seconds=0, elapsed_seconds=0, started_at=None, queued_at=None)
+            if timeline is not None:
+                self.save_timeline(job_id, timeline, db=db)
+            if files is not None:
+                self.save_files(job_id, files, db=db, replace_subtitles=stage == "subtitles")
             self._change_job(db, job_id, changes)
             self.add_log(db, job_id, message)
             return True
@@ -673,3 +672,198 @@ class Store:
                     self.add_log(db, job["id"], message)
                     count += 1
             return count
+
+    def heartbeat_worker(
+        self, worker_id, *, hostname, pid, state, active_job_id=None, stage=None, resources=None,
+    ):
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO worker_heartbeats(id, hostname, pid, state, active_job_id, stage, resources)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s)
+                   ON DUPLICATE KEY UPDATE hostname = VALUES(hostname), pid = VALUES(pid),
+                       state = VALUES(state), active_job_id = VALUES(active_job_id), stage = VALUES(stage),
+                       resources = VALUES(resources), last_seen = NOW(6)""",
+                (worker_id, hostname, pid, state, active_job_id, stage, _json(resources or {})),
+            )
+
+    def list_workers(self, *, max_age=90):
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT *, last_seen > TIMESTAMPADD(SECOND, -%s, NOW(6)) AS recent
+                   FROM worker_heartbeats ORDER BY last_seen DESC LIMIT 200""",
+                (max_age,),
+            ).fetchall()
+        workers = []
+        for row in rows:
+            recent = row.pop("recent")
+            worker = _record(row)
+            worker["name"] = f"{worker['hostname']}:{worker['pid']}"
+            worker["status"] = "online" if recent and worker["state"] != "stopped" else "offline"
+            workers.append(worker)
+        return workers
+
+    def enqueue_preview(self, preview_id, text, voice, rate, pitch, *, owner_id=None):
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO preview_tasks(id, owner_id, text, voice, rate, pitch, state)
+                   VALUES (%s, %s, %s, %s, %s, %s, 'pending')""",
+                (preview_id, owner_id, text, voice, rate, pitch),
+            )
+            return _record(db.execute("SELECT * FROM preview_tasks WHERE id = %s", (preview_id,)).fetchone())
+
+    def get_preview(self, preview_id, *, owner_id=None):
+        query = "SELECT * FROM preview_tasks WHERE id = %s"
+        params = [preview_id]
+        if owner_id is not None:
+            query += " AND owner_id = %s"
+            params.append(owner_id)
+        with self.connect() as db:
+            return _record(db.execute(query, params).fetchone())
+
+    def claim_preview(self, claim_id, *, lease_seconds=120):
+        with self.connect() as db:
+            ticket = db.execute(
+                """SELECT id FROM preview_tasks FORCE INDEX (preview_tasks_queue)
+                   WHERE state = 'pending' AND available_at <= NOW(6)
+                   ORDER BY available_at, id LIMIT 1 FOR UPDATE SKIP LOCKED"""
+            ).fetchone()
+            if not ticket:
+                return None
+            db.execute(
+                """UPDATE preview_tasks SET state = 'running', claim_id = %s, attempt = attempt + 1,
+                       lease_until = TIMESTAMPADD(SECOND, %s, SYSDATE(6)), updated_at = SYSDATE(6)
+                   WHERE id = %s""",
+                (claim_id, lease_seconds, ticket["id"]),
+            )
+            return _record(db.execute("SELECT * FROM preview_tasks WHERE id = %s", (ticket["id"],)).fetchone())
+
+    def heartbeat_preview(self, preview_id, claim_id, *, lease_seconds=120):
+        with self.connect() as db:
+            return bool(db.execute(
+                """UPDATE preview_tasks SET lease_until = TIMESTAMPADD(SECOND, %s, SYSDATE(6))
+                   WHERE id = %s AND claim_id = %s AND state = 'running' AND lease_until > SYSDATE(6)""",
+                (lease_seconds, preview_id, claim_id),
+            ).rowcount)
+
+    def finish_preview(self, preview_id, claim_id, state, *, error=None, retry_delay=0):
+        if state == "queued":
+            state = "pending"
+        if state not in {"pending", "ready", "failed"}:
+            raise ValueError("Invalid voice preview state")
+        with self.connect() as db:
+            return bool(db.execute(
+                """UPDATE preview_tasks
+                   SET state = %s, error = %s, claim_id = NULL, lease_until = NULL,
+                       updated_at = NOW(6), available_at = TIMESTAMPADD(SECOND, %s, NOW(6))
+                   WHERE id = %s AND claim_id = %s AND state = 'running' AND lease_until > SYSDATE(6)""",
+                (state, error, retry_delay, preview_id, claim_id),
+            ).rowcount)
+
+    def recover_previews(self, *, max_attempts=3, limit=100):
+        with self.connect() as db:
+            return db.execute(
+                """UPDATE preview_tasks
+                   SET state = IF(attempt >= %s, 'failed', 'pending'),
+                       error = IF(attempt >= %s, %s, NULL), claim_id = NULL, lease_until = NULL,
+                       available_at = NOW(6), updated_at = NOW(6)
+                   WHERE state = 'running' AND lease_until <= NOW(6) LIMIT %s""",
+                (max_attempts, max_attempts, "Đã hết số lần thử tạo giọng.", limit),
+            ).rowcount
+
+    def stale_previews(self, expire_before, *, limit=100):
+        with self.connect() as db:
+            return [_record(row) for row in db.execute(
+                """SELECT id, state, updated_at FROM preview_tasks
+                   WHERE state IN ('ready', 'failed') AND updated_at < %s ORDER BY updated_at LIMIT %s""",
+                (_db_time(expire_before), limit),
+            )]
+
+    def delete_preview(self, preview_id):
+        with self.connect() as db:
+            return bool(db.execute(
+                "DELETE FROM preview_tasks WHERE id = %s AND state IN ('ready', 'failed')",
+                (preview_id,),
+            ).rowcount)
+
+    def load_timeline(self, job_id, *, owner_id=None, db=None):
+        query = "SELECT t.payload FROM job_timelines t JOIN jobs j ON j.id = t.job_id WHERE t.job_id = %s"
+        params = [job_id]
+        if owner_id is not None:
+            query += " AND j.owner_id = %s"
+            params.append(owner_id)
+        with (self.connect() if db is None else nullcontext(db)) as connection:
+            row = connection.execute(query, params).fetchone()
+            return json.loads(row["payload"]) if row else None
+
+    def save_timeline(self, job_id, timeline, *, db=None):
+        with (self.connect() if db is None else nullcontext(db)) as connection:
+            if db is None and self._job(connection, job_id, lock=True) is None:
+                return False
+            connection.execute(
+                """INSERT INTO job_timelines(job_id, language, duration, payload)
+                   VALUES (%s, %s, %s, %s)
+                   ON DUPLICATE KEY UPDATE language = VALUES(language), duration = VALUES(duration),
+                       payload = VALUES(payload), updated_at = NOW(6)""",
+                (job_id, timeline.get("language"), timeline.get("duration"), _json(timeline)),
+            )
+            connection.execute("DELETE FROM job_segments WHERE job_id = %s", (job_id,))
+            connection.execute("DELETE FROM job_speakers WHERE job_id = %s", (job_id,))
+            connection.executemany(
+                "INSERT INTO job_speakers(job_id, speaker_id, name, voice, payload) VALUES (%s, %s, %s, %s, %s)",
+                [
+                    (job_id, str(speaker["id"]), speaker.get("name"), speaker.get("voice"), _json(speaker))
+                    for speaker in timeline.get("speakers", [])
+                ],
+            )
+            connection.executemany(
+                """INSERT INTO job_segments(job_id, segment_id, position, start_seconds, end_seconds, speaker_id,
+                                            source_text, translation, payload)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                [
+                    (
+                        job_id, str(segment["id"]), position, segment["start"], segment["end"], segment.get("speaker"),
+                        segment.get("text", ""), segment.get("translation", ""), _json(segment),
+                    )
+                    for position, segment in enumerate(timeline.get("segments", []))
+                ],
+            )
+            return True
+
+    def list_files(self, job_id, *, owner_id=None):
+        query = "SELECT f.* FROM job_files f JOIN jobs j ON j.id = f.job_id WHERE f.job_id = %s"
+        params = [job_id]
+        if owner_id is not None:
+            query += " AND j.owner_id = %s"
+            params.append(owner_id)
+        with self.connect() as db:
+            return [_record(row) for row in db.execute(query + " ORDER BY f.kind, f.filename", params)]
+
+    def save_files(self, job_id, files, *, db=None, replace_subtitles=False):
+        records, subtitles = [], []
+        for value in files:
+            kind, storage, name, size = (value[key] for key in ("kind", "storage", "filename", "size_bytes"))
+            if not name or name in {".", ".."} or any(char in name for char in "\\/:\x00"):
+                raise ValueError("Tên tệp lưu trữ không hợp lệ.")
+            records.append((job_id, kind, storage, name, size))
+            suffix = name.removeprefix("subtitles.")
+            if storage == "output" and suffix in {"srt", "vtt", "ass"} and name != suffix:
+                subtitles.append((job_id, suffix, name, size))
+        with (self.connect() if db is None else nullcontext(db)) as connection:
+            if replace_subtitles:
+                connection.execute("DELETE FROM job_subtitles WHERE job_id = %s", (job_id,))
+                connection.execute(
+                    """DELETE FROM job_files WHERE job_id = %s AND storage = 'output'
+                       AND filename IN ('subtitles.srt', 'subtitles.vtt', 'subtitles.ass')""",
+                    (job_id,),
+                )
+            connection.executemany(
+                """INSERT INTO job_files(job_id, kind, storage, filename, size_bytes) VALUES (%s, %s, %s, %s, %s)
+                   ON DUPLICATE KEY UPDATE size_bytes = VALUES(size_bytes), updated_at = NOW(6)""",
+                records,
+            )
+            connection.executemany(
+                """INSERT INTO job_subtitles(job_id, format, filename, size_bytes) VALUES (%s, %s, %s, %s)
+                   ON DUPLICATE KEY UPDATE filename = VALUES(filename), size_bytes = VALUES(size_bytes),
+                       updated_at = NOW(6)""",
+                subtitles,
+            )

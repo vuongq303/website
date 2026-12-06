@@ -38,6 +38,8 @@ class StageResult:
     metadata: dict | None = None
     state: str | None = None
     message: str | None = None
+    timeline: dict | None = None
+    files: list[dict] | None = None
 
 
 def following_stage(stage: str, options: dict) -> tuple[str, int]:
@@ -457,7 +459,7 @@ def _speech_clip(text: str, voice: str, rate: float, pitch: float,
     path = cache / f"{identifier}.wav"
     if not path.exists():
         temporary = path.with_suffix(".tmp.wav")
-        tts.synthesize(text, voice, temporary, rate=rate, pitch=pitch)
+        tts.synthesize(text, voice, temporary, rate=rate, pitch=pitch, check=check)
         check()
         temporary.replace(path)
     return path
@@ -581,7 +583,9 @@ class JobFiles:
         }
         source_settings = [self.options.get("audio_stream"), self.options.get("separation"), self.stem_streams]
         self.source_key = _digest([CACHE_VERSION, stat.st_size, stat.st_mtime_ns, source_settings])
-        speech_key = _digest([self.options.get("language"), bool(self.options.get("diarize"))])
+        speech_key = _digest([
+            self.options.get("language"), bool(self.options.get("diarize")), self.options.get("_models"),
+        ])
         self.cache = self.work / "cache" / self.source_key
         self.speech_cache = self.cache / speech_key
         self.timeline_key = f"{self.source_key}/{speech_key}"
@@ -810,8 +814,28 @@ def execute(stage: str, source: Path, work: Path, output: Path, options: dict, m
     """Execute one durable stage. Each handler can repeat after interruption."""
     check()
     if stage == "probe":
-        return _probe_source(source, report, check)
-    files = JobFiles(source, work, output, options, metadata)
-    result = HANDLERS[stage](files, report, check)
+        result = _probe_source(source, report, check)
+    else:
+        files = JobFiles(source, work, output, options, metadata)
+        result = HANDLERS[stage](files, report, check)
+        if stage in {"translate", "synthesize", "synchronize"}:
+            result.timeline = files.timeline()
+    if stage in {"probe", "separate", "synchronize", "mix", "subtitles", "export"}:
+        result.files = _media_manifest(source, work, output, options, stage)
     check()
     return result
+
+
+def _media_manifest(source: Path, work: Path, output: Path, options: dict, stage: str) -> list[dict]:
+    candidates = [("source", "originals", source)]
+    if (work / "stems.json").is_file():
+        candidates.extend((name, "work", work / f"{name}.wav") for name in ("dialogue", "music", "effects"))
+    candidates.extend((name, "work", work / f"{name}.wav") for name in ("translated", "mixed"))
+    if stage in {"subtitles", "export"}:
+        candidates.extend((fmt, "output", output / f"subtitles.{fmt}") for fmt in ("srt", "vtt", "ass"))
+    if stage == "export":
+        candidates.append(("output", "output", output / f"output.{options.get('format') or 'mp4'}"))
+    return [
+        {"kind": kind, "storage": storage, "filename": path.name, "size_bytes": path.stat().st_size}
+        for kind, storage, path in candidates if path.is_file()
+    ]

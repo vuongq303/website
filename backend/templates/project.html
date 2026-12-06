@@ -1,0 +1,22 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import icon %}
+{% set page_key = 'projects' %}
+{% set page_title = 'Dự án' %}
+{% block scripts %}<script type="module" src="/static/workspace.js"></script>{% endblock %}
+{% block content %}
+<div data-project-feed="{{ job.id }}">
+  <div class="page-heading">
+    <div class="project-title"><a class="back-link" href="/projects">Dự án của bạn</a><h1>{{ job.name }}</h1></div>
+    <a href="/upload" class="button quiet">{{ icon('plus') }} Video mới</a>
+  </div>
+  <nav class="project-nav" aria-label="Chức năng dự án">
+  {% for key, anchor, text in [('preview','preview','Xem trước'),('timeline','timeline','Chỉnh lời thoại'),('speakers','speakers','Nhân vật'),('voices','speakers','Giọng đọc'),('audio','audio','Trộn âm thanh')] %}
+    <a class="button quiet compact" href="/projects/{{ job.id }}/{{ key }}#{{ anchor }}"{% if section == key %} aria-current="page"{% endif %}>{{ text }}</a>
+  {% endfor %}
+  </nav>
+  <p class="feed-note" role="status" data-project-note hidden>Đang kết nối lại với tiến trình trên máy chủ.</p>
+  <p class="app-error" role="alert" data-project-error hidden></p>
+  {% include 'fragments/project_status.html' %}
+  {% include 'fragments/project_workspace.html' %}
+</div>
+{% endblock %}

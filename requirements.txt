@@ -1,7 +1,15 @@
-# Worker dependencies for Python 3.11 on Linux x86-64.
+# Python 3.11 x64. install.bat first selects matching PyTorch CPU/CUDA wheels.
 -r requirements-core.txt
 faster-whisper==1.2.1
 ctranslate2==4.9.2
 piper-tts==1.9.0
-numpy>=1.26,<2.3
+numpy==2.2.6
 soundfile==0.13.1
+torch==2.8.0
+torchaudio==2.8.0
+torchcodec==0.7.0
+pyannote.audio==4.0.3
+pytorch-lightning==2.5.6
+librosa==0.11.0
+PyYAML==6.0.4
+huggingface-hub==2.6.0

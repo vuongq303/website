@@ -1,0 +1,27 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import heading, stamp %}
+{% set page_key = 'logs' %}
+{% set page_title = 'Nhật ký' %}
+{% block content %}
+<div class="page-heading"><div><h1>Nhật ký</h1><p>Đọc các thông báo và lỗi gần đây của tác vụ.</p></div></div>
+{% if user.role == 'admin' %}
+<section class="card jobs-card">
+  {{ heading('server','Nhật ký hệ thống') }}
+  {% if system_logs %}<ul class="system-log-list">{% for log in system_logs %}<li>{{ log }}</li>{% endfor %}</ul>{% else %}<p class="empty-message">Chưa có bản ghi hệ thống.</p>{% endif %}
+</section>
+{% endif %}
+<section class="card jobs-card">
+  {{ heading('document','Nhật ký dự án') }}
+  {% set with_logs = jobs|selectattr('logs')|list %}
+  {% if with_logs %}
+    {% for job in with_logs %}
+      <details class="logs">
+        <summary>{{ job.name }}</summary>
+        <ul>{% for log in job.logs %}<li>{{ stamp(log.time) }}<span>{{ log.message }}</span></li>{% endfor %}</ul>
+      </details>
+    {% endfor %}
+  {% else %}
+    <p class="empty-message">Chưa có nhật ký dự án.</p>
+  {% endif %}
+</section>
+{% endblock %}

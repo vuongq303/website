@@ -1,0 +1,7 @@
+{% set statuses = {'ready':'Sẵn sàng','available':'Sẵn sàng','installed':'Đã cài','missing':'Chưa cài','unavailable':'Chưa sẵn sàng','disabled':'Đã tắt','unknown':'Chưa xác định'} %}
+<ul class="system-list admin-jobs">
+  {% for key, label in [('asr','Nhận diện lời thoại'),('translation','Dịch lời thoại'),('tts','Tạo giọng nói'),('diarization','Phân biệt người nói'),('separation','Tách âm thanh')] %}
+    {% set model = resources.models[key] if resources.models else {} %}
+    <li><strong>{{ label }}</strong><span>{{ model.name or '—' }}</span><span>{{ statuses.get(model.status,model.status or 'Chưa xác định') }}</span></li>
+  {% endfor %}
+</ul>

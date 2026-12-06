@@ -1,0 +1,19 @@
+{% from 'macros.html' import heading, icon %}
+<section class="card upload-card" id="upload" data-upload data-user-id="{{ user.id }}">
+  {{ heading('film','Video nguồn') }}
+  <input id="video-file" class="visually-hidden" type="file" accept=".mp4,.mkv,.avi,.mov,.webm" aria-label="Tải video lên" tabindex="-1">
+  <div class="dropzone" data-dropzone>
+    <span class="upload-icon">{{ icon('upload',32) }}</span>
+    <h3 data-upload-title>Kéo thả video vào đây</h3>
+    <p data-upload-note>Chọn lại cùng tệp để tiếp tục lượt tải còn dở.</p>
+    <div class="action-row">
+      <button class="button primary" type="button" data-upload-choose>{{ icon('plus') }} Chọn video</button>
+      <button class="button secondary" type="button" data-upload-pause hidden>{{ icon('pause') }} Tạm dừng tải lên</button>
+      <button class="button secondary" type="button" data-upload-resume hidden>{{ icon('play') }} Tiếp tục tải lên</button>
+    </div>
+    <progress class="upload-progress" max="100" value="0" aria-label="Tiến độ tải lên" data-upload-progress hidden></progress>
+    <div class="file-types" aria-label="Định dạng hỗ trợ">{% for format in ['MP4','MKV','AVI','MOV','WEBM'] %}<span>{{ format }}</span>{% endfor %}</div>
+  </div>
+  <p class="error-line" role="alert" data-upload-error hidden></p>
+  <noscript><p class="error-line">Cần JavaScript để tải video theo từng phần.</p></noscript>
+</section>
