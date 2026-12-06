@@ -14,7 +14,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .auth import InvalidAccount
 from .database_status import check_database
-from .system import CREATE_NO_WINDOW, FFMPEG, FFPROBE, ORIGINALS, OUTPUT, UPLOADS, WORK, ensure_storage
+from .system import CREATE_NO_WINDOW, ORIGINALS, OUTPUT, UPLOADS, WORK, ensure_storage, executable
 
 
 LOGGER = logging.getLogger(__name__)
@@ -50,8 +50,8 @@ def check_storage_paths():
 @lru_cache(maxsize=1)
 def _media_status(_interval):
     tools = {}
-    for key, binary, label in (("ffmpeg", FFMPEG, "FFmpeg"), ("ffprobe", FFPROBE, "FFprobe")):
-        path = shutil.which(binary)
+    for key, label in (("ffmpeg", "FFmpeg"), ("ffprobe", "FFprobe")):
+        path = shutil.which(executable(f"{key.upper()}_PATH", key))
         hint = f"Cài {label} rồi kiểm tra đường dẫn {key.upper()}_PATH trong .env hoặc PATH của Windows."
         if path is None:
             tools[key] = component("failed", f"Chưa tìm thấy {label}.", hint)

@@ -504,3 +504,14 @@ input[type=range]:disabled { opacity: .4; }
 .service-notice a { text-decoration: underline; text-underline-offset: 3px; }
 .auth-panel > .service-notice { color: #f5cf9c; }
 [data-theme=light] .auth-panel > .service-notice { color: #61401a; }
+
+.bandit-card { margin: 0 0 15px; }
+.diagnostic-grid + .bandit-card { margin: 15px 0 0; }
+.bandit-card .card-heading { margin-bottom: 8px; }
+.bandit-description, .bandit-metrics { color: var(--muted-strong); font-size: 12px; line-height: 1.55; }
+.bandit-meter { margin-top: 13px; max-width: 660px; }
+.bandit-metrics { min-height: 19px; margin-top: 6px; }
+.bandit-login { margin-top: 8px; }
+.bandit-compact { margin: 0; padding: 9px; background: var(--panel-raised); box-shadow: none; }
+.bandit-compact .card-heading { gap: 6px; }
+.bandit-card [data-bandit-message]:empty { display: none; }

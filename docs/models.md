@@ -10,11 +10,13 @@ Qwen 7B mặc định cần khoảng 4,7 GB cho trọng số. Với máy ít RAM
 
 ## BandIt-v2
 
-Với video chỉ có một đường âm thanh đã trộn, cần checkpoint ba đầu ra thoại, nhạc và hiệu ứng tương thích cấu hình `bandit-mus64.yaml` của BandIt-v2, revision `d5563d9031e95fdaa3e5a73d5020b9a0df61adb6`. Đọc điều khoản trọng số trong hồ sơ DnR v3 và chọn đúng checkpoint musical-64 trước khi tải. [BandIt-v2, Apache 2.0](https://github.com/kwatcharasupat/bandit-v2/tree/d5563d9031e95fdaa3e5a73d5020b9a0df61adb6) · [Hồ sơ Zenodo 12701995](https://zenodo.org/records/12701995)
+BandIt v2 dùng checkpoint chính thức `checkpoint-multi.ckpt` và mã nguồn tại revision `d5563d9031e95fdaa3e5a73d5020b9a0df61adb6`. Trình cài kiểm tra MD5 cố định `fea2868787551b0cff36cfcf7c3622a3`. Đường dẫn mặc định là `models/bandit-v2/checkpoint-multi.ckpt`. Xem điều khoản trọng số trong hồ sơ phát hành trước khi sử dụng. [Mã nguồn BandIt-v2, Apache 2.0](https://github.com/kwatcharasupat/bandit-v2/tree/d5563d9031e95fdaa3e5a73d5020b9a0df61adb6) · [Checkpoint chính thức](https://zenodo.org/records/12701995/files/checkpoint-multi.ckpt?download=1)
 
-- Với tệp `.ckpt` xuất hiện độc lập trong hồ sơ, dùng `download_models.bat -BanditFile tên-chính-xác.ckpt`. Trình tải đối chiếu kích thước và checksum chính thức.
-- Nếu checkpoint nằm trong gói nén, tải gói từ hồ sơ, kiểm tra checksum công bố rồi giải nén vào `models/bandit-v2/model.ckpt`. Tính SHA-256 cho checkpoint đã kiểm tra và chạy `download_models.bat -BanditSHA256 mã-sha256`. Script lưu mã bên cạnh checkpoint để lần sau xác minh lại.
-- Với video đã có ba đường âm thanh riêng, dùng `download_models.bat -SkipBandit` và chọn các đường đó khi tạo tác vụ.
+1. Chạy `install.bat` để chuẩn bị Python 3.11 x64, PyTorch và TorchAudio 2.8.0, FFmpeg và FFprobe. Có thể dùng `install.bat -Cpu` hoặc `install.bat -Cuda` theo cấu hình máy. [PyTorch 2.8.0](https://pytorch.org/get-started/previous-versions/)
+2. Chạy `download_models.bat` để cài cùng các mô hình mặc định, hoặc `download_models.bat -BanditOnly` để cài riêng BandIt. Khi website đang chạy, đăng nhập và mở `/system` để cài BandIt và theo dõi quá trình tải và xác minh. Nếu bị gián đoạn, bấm thử lại để tiếp tục từ tệp `.part` khi máy chủ hỗ trợ HTTP Range. Trình cài sử dụng lại checkpoint đã xác minh, bổ sung thư viện cần thiết và thử tách ba đường âm thanh trước khi báo sẵn sàng.
+3. Thử video ngắn có lời thoại và âm thanh nền. Chọn BandIt để tách `dialogue.wav`, `music.wav` và `effects.wav`. BandIt chạy GPU NVIDIA nếu phù hợp và có chế độ CPU.
+
+Để dùng ổ đĩa khác, đặt `VIDEO_TRANSLATOR_BANDIT_SOURCE` và `VIDEO_TRANSLATOR_BANDIT_CHECKPOINT` trong `.env`, với checkpoint nằm ngoài thư mục mã nguồn. Khi thay mã nguồn BandIt cũ, trình cài giữ một bản sao ở thư mục bên cạnh có đuôi `.previous-*`. Với video đã có ba đường âm thanh riêng, dùng `download_models.bat -SkipBandit` và chọn các đường đó khi tạo tác vụ.
 
 ## Phân biệt người nói
 

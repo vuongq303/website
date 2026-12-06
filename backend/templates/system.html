@@ -4,6 +4,8 @@
 {% set page_title = 'Hệ thống' %}
 {% set database = database|default({}, true) %}
 
+{% block scripts %}{% if user %}<script type="module" src="/static/bandit.js"></script>{% endif %}{% endblock %}
+
 {% block content %}
   {% include 'fragments/system_checks.html' %}
 {% endblock %}

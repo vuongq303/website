@@ -58,10 +58,13 @@
                 <div class="select-wrap"><select id="separation" name="separation"{% if not draft %} disabled{% endif %}>
                   <option value="auto">Tự động</option>
                   <option value="tracks"{% if opts.separation == 'tracks' %} selected{% endif %}>Dùng các đường âm thanh đã chọn</option>
-                  <option value="bandit"{% if opts.separation == 'bandit' %} selected{% endif %}{% if not health.separation %} disabled{% endif %}>Mô hình BandIt</option>
+                  <option value="bandit" data-bandit-option{% if opts.separation == 'bandit' %} selected{% endif %}{% if not health.separation %} disabled{% endif %}>Mô hình BandIt</option>
                   <option value="none"{% if opts.separation == 'none' %} selected{% endif %}>Chỉ dùng đường âm thanh thoại</option>
                 </select>{{ icon('down',15,'select-chevron') }}</div>
               </label>
+              {% if draft and not health.separation %}
+                {% with bandit_compact=true %}{% include 'fragments/bandit_install.html' %}{% endwith %}
+              {% endif %}
               {{ tracks_select('dialogue_stream','Lời thoại gốc',tracks,opts.dialogue_stream,not draft) }}
               {{ tracks_select('music_stream','Nhạc nền',tracks,opts.music_stream,not draft) }}
               {{ tracks_select('effects_stream','Hiệu ứng và môi trường',tracks,opts.effects_stream,not draft) }}

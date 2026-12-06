@@ -7,8 +7,7 @@ param(
     [switch]$Diarization,
     [switch]$Piper,
     [switch]$SkipBandit,
-    [string]$BanditFile,
-    [string]$BanditSHA256,
+    [switch]$BanditOnly,
     [switch]$NoBrowser
 )
 
@@ -132,7 +131,6 @@ function Install-Website {
     $ffprobe = Find-Executable 'ffprobe.exe'
     $null = Find-OrInstall-OptionalTool 'ollama.exe' 'Ollama.Ollama'
     $espeak = Find-OrInstall-OptionalTool 'espeak-ng.exe' 'eSpeak-NG.eSpeak-NG'
-    if (-not $SkipBandit) { $null = Find-OrInstall-OptionalTool 'git.exe' 'Git.Git' }
     try {
         if ($ffmpeg) {
             Invoke-Checked $ffmpeg @('-version')
@@ -162,8 +160,7 @@ try {
             if ($Diarization) { $arguments += '--diarization' }
             if ($Piper) { $arguments += '--piper' }
             if ($SkipBandit) { $arguments += '--skip-bandit' }
-            if ($BanditFile) { $arguments += @('--bandit-file', $BanditFile) }
-            if ($BanditSHA256) { $arguments += @('--bandit-sha256', $BanditSHA256) }
+            if ($BanditOnly) { $arguments += '--bandit-only' }
             Invoke-Checked $venv $arguments
         }
         'Start' {

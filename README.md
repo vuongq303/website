@@ -44,7 +44,9 @@ Chạy `install.bat` để tạo `.venv`, cài bộ thư viện đã cố địn
 .\start.bat
 ```
 
-`start.bat` mở `http://127.0.0.1:8000` sau khi xác nhận Uvicorn đã phản hồi. Worker bắt đầu khi kết nối MySQL, schema, thư mục lưu trữ, FFmpeg và FFprobe đã qua kiểm tra. Khi các điều kiện này chưa đủ, trang `/system` vẫn hiển thị nguyên nhân và cách xử lý. Chuẩn bị mô hình bằng `download_models.bat` trước khi chạy các công đoạn AI. Với video đã có đường thoại, nhạc và hiệu ứng riêng, dùng `download_models.bat -SkipBandit`. [Mô hình, giấy phép và kiểm tra toàn vẹn](docs/models.md)
+`start.bat` mở `http://127.0.0.1:8000` sau khi xác nhận Uvicorn đã phản hồi. Worker bắt đầu khi kết nối MySQL, schema, thư mục lưu trữ, FFmpeg và FFprobe đã qua kiểm tra. Khi các điều kiện này chưa đủ, trang `/system` hiển thị nguyên nhân và cách xử lý.
+
+`download_models.bat` chuẩn bị mô hình AI, tải checkpoint BandIt v2 chính thức `checkpoint-multi.ckpt` và đối chiếu MD5 đã ghim. Dùng `download_models.bat -BanditOnly` để chỉ cài BandIt. Người đã đăng nhập có thể bấm **Cài đặt BandIt** tại `/system`, theo dõi tiến trình và bấm thử lại để dùng phần đã tải. VietDub đánh dấu BandIt sẵn sàng sau khi tách được ba đường của mẫu âm thanh kiểm tra. Với video đã có đường thoại, nhạc và hiệu ứng riêng, dùng `download_models.bat -SkipBandit`. [Mô hình, giấy phép và kiểm tra toàn vẹn](docs/models.md)
 
 Ứng dụng kiểm tra lại nếu dịch vụ MySQL khởi động muộn. Sau khi sửa giá trị trong `.env`, dùng `stop.bat` rồi `start.bat` để nạp cấu hình mới.
 

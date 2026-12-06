@@ -586,13 +586,29 @@ class JobFiles:
         speech_key = _digest([
             self.options.get("language"), bool(self.options.get("diarize")), self.options.get("_models"),
         ])
-        self.cache = self.work / "cache" / self.source_key
-        self.speech_cache = self.cache / speech_key
-        self.timeline_key = f"{self.source_key}/{speech_key}"
+        cache_root = self.work / "cache"
+        self.cache = cache_root / self.source_key
+        self.stem_marker = self.work / "stems.json"
+        try:
+            marker = read_json(self.stem_marker)
+        except (OSError, ValueError):
+            marker = {}
+        self.completed_stems = marker if isinstance(marker, dict) else {}
+        recorded_key = self.completed_stems.get("key")
+        recorded_source = self.completed_stems.get("source_key", recorded_key)
+        stems_key = self.source_key
+        if (
+            recorded_source == self.source_key and isinstance(recorded_key, str)
+            and len(recorded_key) == 24 and all(char in "0123456789abcdef" for char in recorded_key)
+        ):
+            # Use the completed stems' identity while working on that version of the timeline.
+            stems_key = recorded_key
+        self.speech_cache = cache_root / stems_key / speech_key
+        self.timeline_key = f"{stems_key}/{speech_key}"
         self.stems = {name: self.work / f"{name}.wav" for name in ("dialogue", "music", "effects")}
+        self.cache.mkdir(parents=True, exist_ok=True)
         self.speech_cache.mkdir(parents=True, exist_ok=True)
         self.prepared = self.cache / "source_audio.wav"
-        self.stem_marker = self.work / "stems.json"
         self.timeline_path = self.work / "timeline.json"
         self.duration = float(self.info["duration"])
         self.translated = self.work / "translated.wav"
@@ -629,9 +645,12 @@ def _extract_source_audio(files: JobFiles, report: Report, check: Check) -> Stag
 
 
 def _separate_audio(files: JobFiles, report: Report, check: Check) -> StageResult:
-    cache = read_json(files.stem_marker) if files.stem_marker.exists() else {}
     mode = files.options.get("separation") or "auto"
-    if cache.get("key") != files.source_key or not all(path.is_file() for path in files.stems.values()):
+    identity = media.separation_cache_identity(
+        files.info, stream=files.options.get("audio_stream"), mode=mode, stem_streams=files.stem_streams,
+    )
+    key = _digest([files.source_key, identity]) if identity else files.source_key
+    if files.completed_stems.get("key") != key or not all(path.is_file() for path in files.stems.values()):
         files.stem_marker.unlink(missing_ok=True)
         for path in files.stems.values():
             path.unlink(missing_ok=True)
@@ -644,7 +663,7 @@ def _separate_audio(files: JobFiles, report: Report, check: Check) -> StageResul
             progress=_stage_progress(report, check, "separate", 0.08, 0.29, files.duration, message),
         )
         check()
-        write_json(files.stem_marker, {"key": files.source_key})
+        write_json(files.stem_marker, {"key": key, "source_key": files.source_key})
     files.prepared.unlink(missing_ok=True)
     message = "Đã chuẩn bị ba đường âm thanh gốc"
     if mode == "none":

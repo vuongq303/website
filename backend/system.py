@@ -37,7 +37,19 @@ def executable(name: str, default: str) -> str:
             return str(resolve_local_path(value))
         except (OSError, RuntimeError, ValueError):
             return value
-    return shutil.which(value) or value
+    if found := shutil.which(value):
+        return found
+    if os.name == "nt":
+        filename = value if value.lower().endswith(".exe") else value + ".exe"
+        for key, suffix in (
+            ("LOCALAPPDATA", Path("Microsoft/WinGet/Links")),
+            ("ProgramFiles", Path("WinGet/Links")),
+        ):
+            if base := os.getenv(key):
+                candidate = Path(base) / suffix / filename
+                if candidate.is_file():
+                    return str(candidate)
+    return value
 
 
 DATA = _env_path("VIDEO_TRANSLATOR_DATA", ROOT / "data")
@@ -51,6 +63,7 @@ FFMPEG = executable("FFMPEG_PATH", "ffmpeg")
 FFPROBE = executable("FFPROBE_PATH", "ffprobe")
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CORE_PROCESSING = ("faster-whisper", "ctranslate2", "numpy", "soundfile")
+BANDIT_PACKAGES = ("torch", "torchaudio", "pytorch-lightning", "librosa", "numpy", "PyYAML", "soundfile")
 _STORAGE_LOCATIONS = {
     "originals": ORIGINALS,
     "work": WORK,
@@ -155,7 +168,7 @@ def cuda_device_count() -> int:
 
 def processing_packages() -> dict:
     installed = {}
-    for package in (*CORE_PROCESSING, "piper-tts", "pyannote.audio", "torch", "torchaudio", "pytorch-lightning"):
+    for package in dict.fromkeys((*CORE_PROCESSING, "piper-tts", "pyannote.audio", *BANDIT_PACKAGES)):
         try:
             installed[package] = version(package)
         except PackageNotFoundError:
@@ -352,20 +365,38 @@ def bandit_assets() -> tuple[Path, Path]:
     root = MODELS / "bandit-v2"
     return (
         _env_path("VIDEO_TRANSLATOR_BANDIT_SOURCE", root / "source"),
-        _env_path("VIDEO_TRANSLATOR_BANDIT_CHECKPOINT", root / "model.ckpt"),
+        _env_path("VIDEO_TRANSLATOR_BANDIT_CHECKPOINT", root / "checkpoint-multi.ckpt"),
     )
 
 
-def _bandit_installed(packages: dict) -> bool:
+def bandit_status(packages: dict | None = None) -> dict:
+    """Check verified assets and installed packages without importing ML runtimes."""
+    from .bandit_download import check_assets
+    from .bandit_runtime import PYTHON_PACKAGES, TORCH
+
+    if packages is None:
+        packages = processing_packages()
+    missing = [name for name in BANDIT_PACKAGES if not packages.get(name)]
+    installed = {name: package for name, package in packages.items() if package}
+    incompatible = []
+    for requirement in (*TORCH, *PYTHON_PACKAGES):
+        name, expected = requirement.split("==", 1)
+        if name in installed and installed[name].partition("+")[0] != expected:
+            incompatible.append(name)
+    if installed.get("torch") and installed.get("torchaudio") and installed["torch"] != installed["torchaudio"]:
+        incompatible = list(dict.fromkeys((*incompatible, "torch", "torchaudio")))
     try:
-        source, checkpoint = bandit_assets()
-        return (
-            (source / "configs/models/bandit-mus64.yaml").is_file()
-            and checkpoint.is_file()
-            and all(packages.get(package) for package in ("torch", "torchaudio", "pytorch-lightning", "soundfile"))
-        )
+        assets = check_assets(*bandit_assets())
     except (OSError, RuntimeError, ValueError):
-        return False
+        assets = {"source_ready": False, "checkpoint_ready": False, "checkpoint_state": "invalid", "ready": False}
+    return {
+        "source_ready": assets["source_ready"],
+        "checkpoint_ready": assets["checkpoint_ready"],
+        "checkpoint_state": assets["checkpoint_state"],
+        "missing_packages": missing,
+        "incompatible_packages": incompatible,
+        "ready": assets["ready"] and not missing and not incompatible,
+    }
 
 
 def _cache_has_files(repository: str, filenames: tuple[str, ...]) -> bool:
@@ -452,7 +483,7 @@ def model_status() -> dict:
     )
     voices = VietnameseTTS().voices()
     available_voices = [voice["id"] for voice in voices if voice.get("available", True)]
-    bandit_ready = _bandit_installed(packages)
+    bandit = bandit_status(packages)
 
     def entry(name: str, installed: bool) -> dict:
         return {"name": name, "installed": installed, "status": "ready" if installed else "missing"}
@@ -468,7 +499,7 @@ def model_status() -> dict:
         },
         "tts": {**entry("Piper / eSpeak NG", bool(available_voices)), "voices": available_voices},
         "diarization": entry(_model_label(diarization_name), diarization_ready),
-        "separation": entry("BandIt v2", bandit_ready),
+        "separation": {**entry("BandIt v2 · checkpoint-multi", bandit["ready"]), **bandit},
     }
 
 
@@ -494,12 +525,12 @@ def health() -> dict:
     packages = processing_packages()
     return {
         "status": "ok",
-        "ffmpeg": bool(shutil.which(FFMPEG)),
-        "ffprobe": bool(shutil.which(FFPROBE)),
+        "ffmpeg": bool(shutil.which(executable("FFMPEG_PATH", "ffmpeg"))),
+        "ffprobe": bool(shutil.which(executable("FFPROBE_PATH", "ffprobe"))),
         "gpu": gpu_status(),
         "packages": packages,
         "disk": storage_status(),
         "ollama": ollama_status(_selected_models().get("OLLAMA_MODEL")),
         "diarization": packages["pyannote.audio"] is not None and packages["torch"] is not None,
-        "separation": _bandit_installed(packages),
+        "separation": bandit_status(packages)["ready"],
     }

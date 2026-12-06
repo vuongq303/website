@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from contextlib import suppress
 import hashlib
 import json
+import logging
 import math
 import os
+from pickle import UnpicklingError
 import queue
 import re
 import shutil
@@ -17,7 +21,7 @@ import unicodedata
 from pathlib import Path
 from typing import Callable, Iterable
 
-from .system import CREATE_NO_WINDOW, FFMPEG, FFPROBE, ROOT, bandit_assets, prepare_cuda_dlls, stop_subprocess
+from .system import CREATE_NO_WINDOW, ROOT, bandit_assets, bandit_status, executable, prepare_cuda_dlls, stop_subprocess
 
 Check = Callable[[], None]
 Progress = Callable[[float], None]
@@ -25,7 +29,11 @@ Progress = Callable[[float], None]
 RATE = 48000
 CHANNELS = 2
 STEMS = ("dialogue", "music", "effects")
+BANDIT_CONFIG = "configs/models/bandit-mus64.yaml"
+_BANDIT_RUNTIME_REVISION = "mus64-48000-stereo-batch-8s-1s-overlap-v2"
+_BANDIT_STEMS = {"dialogue": "speech", "music": "music", "effects": "sfx"}
 _FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,wav,mp3"
+_LOGGER = logging.getLogger(__name__)
 
 
 class MediaError(RuntimeError):
@@ -97,6 +105,8 @@ def _run(
                     continue
                 if progress:
                     progress(seconds)
+            elif line.startswith("bandit_status="):
+                _LOGGER.info("%s", line.partition("=")[2])
             elif not line.startswith(("frame=", "fps=", "stream_", "bitrate=", "total_size=",
                                       "out_time_ms=", "out_time=", "dup_frames=", "drop_frames=",
                                       "speed=", "progress=")) and line:
@@ -118,7 +128,7 @@ def _ffmpeg(
     cwd: Path | None = None,
 ) -> None:
     _run(
-        [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "warning", "-y",
+        [executable("FFMPEG_PATH", "ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "warning", "-y",
          "-progress", "pipe:1", "-nostats", *args],
         check, progress, cwd,
     )
@@ -127,7 +137,7 @@ def _ffmpeg(
 def _probe(path: Path) -> dict:
     try:
         result = subprocess.run(
-            [FFPROBE, "-v", "error", "-show_streams", "-show_format",
+            [executable("FFPROBE_PATH", "ffprobe"), "-v", "error", "-show_streams", "-show_format",
              "-of", "json", *_ffmpeg_input(path)],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=60, creationflags=CREATE_NO_WINDOW,
@@ -320,19 +330,36 @@ def _named_stems(tracks: list[dict], selected: dict, overrides: dict | None) -> 
 
 def _bandit_assets() -> tuple[Path, Path]:
     source, model = bandit_assets()
-    if not (source / "configs/models/bandit-mus64.yaml").is_file() or not model.is_file():
+    status = bandit_status()
+    if not status["source_ready"] or not status["checkpoint_ready"]:
         raise MediaError(
-            "Thiếu mã nguồn hoặc trọng số BandIt v2. Chạy download_models.bat và xem hướng dẫn "
-            "cho bản ghi Zenodo 12701995, hoặc chọn ba đường âm thanh gốc nếu video có sẵn."
+            "Mã nguồn hoặc checkpoint-multi chính thức của BandIt v2 chưa được xác minh. "
+            "Cài BandIt trong ứng dụng hoặc chạy download_models.bat."
         )
+    if missing := status["missing_packages"]:
+        raise MediaError("Thiếu thư viện BandIt: " + ", ".join(missing) + ". Chạy install.bat.")
+    if incompatible := status["incompatible_packages"]:
+        raise MediaError("Phiên bản thư viện BandIt chưa khớp: " + ", ".join(incompatible) + ". Chạy install.bat.")
     return source, model
+
+
+def separation_cache_identity(info, stream=None, mode="auto", stem_streams=None) -> str | None:
+    """Identify the model only for routes that actually invoke BandIt."""
+    if mode in {"none", "tracks"}:
+        return None
+    tracks = info["audio_tracks"]
+    if mode != "bandit" and len(_named_stems(tracks, select_audio_track(tracks, stream), stem_streams)) == len(STEMS):
+        return None
+    from .bandit_download import BANDIT_CHECKPOINT_MD5, BANDIT_SOURCE_REVISION
+
+    return f"{BANDIT_SOURCE_REVISION}/{BANDIT_CHECKPOINT_MD5}/{_BANDIT_RUNTIME_REVISION}"
 
 
 def _separation_cache(job_dir: Path, video: Path, stream: int, source: Path, model: Path) -> Path:
     video_stat, model_stat = video.stat(), model.stat()
-    config = (source / "configs/models/bandit-mus64.yaml").read_bytes()
+    config = (source / BANDIT_CONFIG).read_bytes()
     key = repr((
-        "bandit-v2-8s-1s-cache-v1", video_stat.st_size, video_stat.st_mtime_ns, stream,
+        _BANDIT_RUNTIME_REVISION, video_stat.st_size, video_stat.st_mtime_ns, stream,
         str(source), str(model), model_stat.st_size, model_stat.st_mtime_ns, config,
     )).encode()
     path = job_dir / "cache" / ("bandit-" + hashlib.sha256(key).hexdigest()[:24])
@@ -398,7 +425,7 @@ def separate(
         extract_audio(video, mixed, selected["index"], check, total_duration=length)
     try:
         _run(
-            [sys.executable, "-m", "backend.media", "--bandit", str(source), str(model),
+            [sys.executable, "-X", "utf8", "-m", "backend.media", "--bandit", str(source), str(model),
              str(mixed), str(job_dir), str(cache), str(device)],
             check, progress, ROOT,
         )
@@ -409,49 +436,123 @@ def separate(
     return outputs
 
 
+def _bandit_cuda_available() -> bool:
+    """Probe the PyTorch CUDA runtime used by BandIt in a separate process."""
+    try:
+        prepare_cuda_dlls()
+        import torch
+
+        if not torch.cuda.is_available():
+            return False
+        torch.zeros(1, device="cuda").cpu()
+        return True
+    except (ImportError, RuntimeError, OSError, ValueError):
+        return False
+
+
+def validate_bandit_runtime(source: Path | None = None, *, allow_cuda: bool = True) -> dict:
+    """Test native imports and the audio stack without loading a checkpoint."""
+    try:
+        prepare_cuda_dlls()
+        import librosa
+        import pytorch_lightning
+        import soundfile
+        import torch
+        import torchaudio
+        import yaml
+
+        if torch.__version__.split("+")[0] != "2.8.0" or torch.__version__ != torchaudio.__version__:
+            raise MediaError("BandIt cần PyTorch và TorchAudio 2.8.0 cùng biến thể CPU hoặc CUDA.")
+        if "RF64" not in soundfile.available_formats() or abs(float(librosa.hz_to_midi(440)) - 69) > 0.01:
+            raise MediaError("Thư viện âm thanh chưa hỗ trợ đúng RF64 hoặc xử lý dải tần BandIt.")
+        if source is not None:
+            metadata = yaml.safe_load((source / BANDIT_CONFIG).read_text(encoding="utf-8"))
+            if metadata.get("cls") != "Bandit" or metadata["kwargs"].get("n_bands") != 64:
+                raise MediaError("Cấu hình BandIt musical-64 chính thức không hợp lệ.")
+            sys.path.insert(0, str(source))
+            from src.models.bandit.bandit import Bandit
+
+            if not issubclass(Bandit, pytorch_lightning.LightningModule):
+                raise MediaError("Không nhận diện được lớp BandIt chính thức.")
+    except MediaError:
+        raise
+    except Exception as error:
+        raise MediaError(
+            f"Không kiểm tra được thư viện BandIt ({type(error).__name__}). "
+            "Chạy trình cài BandIt hoặc check_system.bat để kiểm tra môi trường."
+        ) from error
+    return {"torch": str(torch.__version__), "torchaudio": str(torchaudio.__version__),
+            "device": "cuda" if allow_cuda and _bandit_cuda_available() else "cpu"}
+
+
 def _load_bandit(source: Path, checkpoint: Path, device: str):
+    prepare_cuda_dlls()
     import torch
     import yaml
+    from torch.torch_version import TorchVersion
 
-    sys.path.insert(0, str(source))
+    if str(source) not in sys.path:
+        sys.path.insert(0, str(source))
     from src.models.bandit.bandit import Bandit
 
-    config = yaml.safe_load((source / "configs/models/bandit-mus64.yaml").read_text(encoding="utf-8"))
-    model = Bandit(fs=RATE, stems=["speech", "music", "sfx"], **config["kwargs"])
-    checkpoint_data = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    config = yaml.safe_load((source / BANDIT_CONFIG).read_text(encoding="utf-8"))
+    model = Bandit(fs=RATE, stems=list(_BANDIT_STEMS.values()), **config["kwargs"])
+    try:
+        with torch.serialization.safe_globals([TorchVersion]):
+            checkpoint_data = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    except UnpicklingError as error:
+        raise MediaError("Không đọc được tensor an toàn từ checkpoint-multi.ckpt chính thức.") from error
+    if not isinstance(checkpoint_data, Mapping):
+        raise MediaError("Checkpoint-multi không chứa cấu trúc tensor BandIt.")
     state = checkpoint_data.get("state_dict", checkpoint_data)
-    weights = {key.removeprefix("model."): value for key, value in state.items() if key.startswith("model.")}
-    model.load_state_dict(weights or state, strict=True)
+    if not isinstance(state, Mapping):
+        raise MediaError("Checkpoint-multi không chứa state_dict của mô hình BandIt.")
+    weights = {key.removeprefix("model."): value for key, value in state.items()
+               if isinstance(key, str) and key.startswith("model.")}
+    try:
+        model.load_state_dict(weights or state, strict=True)
+    except (TypeError, RuntimeError) as error:
+        raise MediaError("Tensor trong checkpoint-multi không khớp với cấu hình BandIt musical-64.") from error
     return model.eval().to(device)
 
 
 def _bandit_inference(
     source: Path, checkpoint: Path, mixture: Path, job_dir: Path, cache: Path, device: str,
-) -> None:
-    prepare_cuda_dlls()
+) -> str:
+    from .bandit_download import check_assets
+
+    verified = check_assets(source, checkpoint, verify=True)
+    if not verified["ready"]:
+        raise MediaError("Không xác minh được mã nguồn hoặc MD5 của checkpoint-multi BandIt.")
+    runtime = validate_bandit_runtime(source, allow_cuda=device != "cpu")
     import torch
 
-    actual_device = "cuda" if device != "cpu" and torch.cuda.is_available() else "cpu"
-    if actual_device == "cpu":
-        torch.set_num_threads(min(4, os.cpu_count() or 1))
+    actual_device = runtime["device"]
     outputs = {stem: _working(job_dir / f"{stem}.wav") for stem in STEMS}
     try:
         for inference_device in (("cuda", "cpu") if actual_device == "cuda" else ("cpu",)):
+            if inference_device == "cpu":
+                torch.set_num_threads(min(4, os.cpu_count() or 1))
+            print(f"bandit_status=BandIt đang dùng {inference_device.upper()}.", flush=True)
             try:
                 _write_bandit_stems(source, checkpoint, mixture, outputs, cache, inference_device)
                 break
-            except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+            except (torch.cuda.OutOfMemoryError, RuntimeError, OSError) as exc:
                 if inference_device != "cuda" or not (
                     isinstance(exc, torch.cuda.OutOfMemoryError)
-                    or any(word in str(exc).lower() for word in ("cuda", "cudnn", "cublas"))
+                    or any(word in str(exc).lower() for word in (
+                        "cuda", "cudnn", "cublas", "out of memory", "no kernel image",
+                    ))
                 ):
                     raise
-                print(f"BandIt chuyển sang CPU sau lỗi GPU: {exc}", flush=True)
+                print("bandit_status=BandIt chuyển sang CPU vì GPU không chạy được mô hình.", flush=True)
             finally:
                 if inference_device == "cuda":
-                    torch.cuda.empty_cache()
+                    with suppress(RuntimeError, OSError):
+                        torch.cuda.empty_cache()
         for stem, path in outputs.items():
             path.replace(job_dir / f"{stem}.wav")
+        return inference_device
     finally:
         for path in outputs.values():
             path.unlink(missing_ok=True)
@@ -470,8 +571,9 @@ def _write_bandit_stems(source, checkpoint, mixture, outputs, cache, device) -> 
     hop = window - overlap
     ramp = (0.5 - 0.5 * np.cos(np.linspace(0, math.pi, overlap, dtype=np.float32)))[:, None]
     previous = None
-    source_names = {"dialogue": "speech", "music": "music", "effects": "sfx"}
     with sf.SoundFile(mixture) as audio, contextlib.ExitStack() as stack, torch.inference_mode():
+        if audio.samplerate != RATE or audio.channels != CHANNELS or len(audio) == 0:
+            raise MediaError("BandIt cần đầu vào WAV stereo 48 kHz đã trích xuất từ video.")
         output_format = "RF64" if len(audio) * CHANNELS * 2 + 1024 >= 2 ** 32 else "WAV"
         writers = {
             stem: stack.enter_context(sf.SoundFile(
@@ -483,11 +585,16 @@ def _write_bandit_stems(source, checkpoint, mixture, outputs, cache, device) -> 
             actual_frames = min(window, len(audio) - offset)
             last = offset + actual_frames >= len(audio)
             cached = cache / f"chunk-{offset // hop:08d}.npy"
+            expected_shape = (len(STEMS), actual_frames, CHANNELS)
+            prediction = None
             if cached.is_file():
-                prediction = np.load(cached, allow_pickle=False)
-                if prediction.shape != (len(STEMS), actual_frames, CHANNELS):
-                    raise MediaError(f"Đoạn âm thanh đã lưu không hợp lệ: {cached.name}")
-            else:
+                try:
+                    saved = np.load(cached, allow_pickle=False)
+                    if saved.shape == expected_shape and np.isfinite(saved).all():
+                        prediction = saved
+                except (OSError, ValueError, EOFError):
+                    pass
+            if prediction is None:
                 if network is None:
                     network = _load_bandit(source, checkpoint, device)
                 audio.seek(offset)
@@ -498,10 +605,12 @@ def _write_bandit_stems(source, checkpoint, mixture, outputs, cache, device) -> 
                 tensor = torch.from_numpy(chunk.T.copy()).unsqueeze(1).to(device)
                 estimates = network({"mixture": {"audio": tensor}})["estimates"]
                 prediction = np.stack([
-                    estimates[source_names[stem]]["audio"].squeeze(1).transpose(0, 1).cpu().numpy()[:actual_frames]
+                    estimates[_BANDIT_STEMS[stem]]["audio"].squeeze(1).transpose(0, 1).cpu().numpy()[:actual_frames]
                     for stem in STEMS
                 ])
                 del estimates, tensor
+                if prediction.shape != expected_shape or not np.isfinite(prediction).all():
+                    raise RuntimeError(f"BandIt trên {device.upper()} trả về đoạn âm thanh không hợp lệ.")
                 temporary = _working(cached)
                 np.save(temporary, prediction, allow_pickle=False)
                 temporary.replace(cached)

@@ -2,8 +2,10 @@
 {% from 'macros.html' import heading, icon %}
 {% set page_key = 'models' %}
 {% set page_title = 'Mô hình AI' %}
+{% block scripts %}<script type="module" src="/static/bandit.js"></script>{% endblock %}
 {% block content %}
 <div class="page-heading"><div><h1>Cấu hình mô hình AI</h1><p>Lựa chọn này áp dụng cho các tác vụ mới.</p></div></div>
+{% include 'fragments/bandit_install.html' %}
 <section class="card preferences-card">
   {{ heading('settings','Lựa chọn mô hình') }}
   <form method="post" action="/admin/models" class="model-form">

@@ -28,7 +28,7 @@ from pymysql import MySQLError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
-from . import model_settings, uploads
+from . import bandit_install, model_settings, uploads
 from .auth import AccountExists, Auth, InvalidAccount, SESSION_COOKIE, SESSION_MAX_AGE
 from .runtime_logs import configure_log, recent_system_logs
 from .startup import StartupStatus, component, database_check_failed
@@ -143,7 +143,11 @@ async def lifespan(_app):
         configure_log("web")
     except OSError:
         LOGGER.warning("Không mở được thư mục nhật ký; tiếp tục ghi ra cửa sổ chạy server.")
-    tasks = [asyncio.create_task(task()) for task in (STARTUP.monitor, expire_uploads)]
+    tasks = [
+        asyncio.create_task(STARTUP.monitor()),
+        asyncio.create_task(expire_uploads()),
+        asyncio.create_task(run_in_threadpool(bandit_install.verify_existing)),
+    ]
     try:
         yield
     finally:
@@ -442,7 +446,24 @@ def get_health(_user: CurrentUser):
     workers = active_workers()
     status["workers_online"] = sum(worker.get("status") == "online" for worker in workers)
     status.update({key: check["status"] == "ready" for key, check in STARTUP.media.items()})
+    status["separation"] = bandit_install.status()["state"] == "ready"
     return status
+
+
+@app.get("/api/models/bandit")
+def bandit_status(_user: CurrentUser):
+    return bandit_install.status(can_install=True)
+
+
+@app.post("/api/models/bandit/install", status_code=202)
+def bandit_install_request(_user: CurrentUser):
+    try:
+        return bandit_install.start()
+    except (OSError, ValueError, RuntimeError) as error:
+        LOGGER.warning("Không thể khởi chạy trình cài BandIt (%s).", type(error).__name__)
+        raise HTTPException(
+            503, "Không thể chạy trình cài BandIt. Kiểm tra quyền ghi vào thư mục mô hình và nhật ký.",
+        ) from error
 
 
 @app.get("/api/voices")
@@ -802,6 +823,8 @@ def get_file(job_id: str, key: str, user: CurrentUser, download: bool = False):
 @app.get("/api/admin/resources")
 def admin_resources(_admin: Admin):
     result = resource_status()
+    bandit_ready = bandit_install.status()["state"] == "ready"
+    result["models"]["separation"].update(installed=bandit_ready, status="ready" if bandit_ready else "missing")
     jobs = STORE.list(states=("queued", "running"))
     queue = positions(jobs)
     workers = active_workers()
@@ -916,7 +939,7 @@ def project_context(job_id, user):
             if exc.status_code != 404:
                 raise
     return {"user": user, "job": job, "timeline": timeline,
-            "health": get_health(user), **get_voices(user)}
+            "health": get_health(user), "bandit": bandit_install.status(can_install=True), **get_voices(user)}
 
 
 @app.get("/projects/{job_id}")
@@ -968,9 +991,10 @@ def render_system(request, user, *, status_code=200):
         user = None
     resources = optional_resources(int(time.monotonic()) // 5)
     models = resources.get("models", {})
+    bandit = bandit_install.status(can_install=user is not None)
     asr_hint = "Chạy download_models.bat để chuẩn bị mô hình."
     model_hints = {
-        "separation": "Cấu hình checkpoint BandIt, hoặc dùng các đường âm thanh có sẵn trong video.",
+        "separation": "Cài BandIt v2 ở mục bên dưới, hoặc dùng các đường âm thanh có sẵn trong video.",
         "asr": asr_hint,
         "translation": "Khởi động Ollama rồi chạy download_models.bat để tải mô hình dịch.",
         "tts": "Cài eSpeak NG hoặc tải giọng Piper bằng download_models.bat.",
@@ -994,7 +1018,7 @@ def render_system(request, user, *, status_code=200):
         ),
     }
     for key, hint in model_hints.items():
-        installed = models.get(key, {}).get("installed")
+        installed = bandit["state"] == "ready" if key == "separation" else models.get(key, {}).get("installed")
         components[key] = (
             component("ready", "Đã phát hiện mô hình hoặc bộ tạo giọng.")
             if installed else component("warning", "Chưa xác nhận mô hình sẵn sàng.", hint)
@@ -1020,7 +1044,7 @@ def render_system(request, user, *, status_code=200):
         "database", "worker", "ffmpeg", "ffprobe", "storage", "asr", "translation", "tts",
     ))
     return html(request, "system.html", user=user, status_code=status_code, components=components,
-                database=STARTUP.database, health=status, resources=resources, limited=limited)
+                database=STARTUP.database, health=status, resources=resources, limited=limited, bandit=bandit)
 
 
 @app.get("/system")
@@ -1044,7 +1068,8 @@ def admin_fragment(request: Request):
 def model_page(request: Request, saved: bool = False):
     user = page_user(request, admin=True)
     return html(request, "models.html", user=user, resources=admin_resources(user),
-                model_settings=model_settings.get_settings(), saved=saved, error=None)
+                model_settings=model_settings.get_settings(), saved=saved, error=None,
+                bandit=bandit_install.status(can_install=True))
 
 
 @app.post("/admin/models")
@@ -1056,7 +1081,7 @@ def model_form(request: Request, whisper_model: Annotated[str, Form(max_length=6
     except ValueError as exc:
         return html(request, "models.html", user=user, resources=admin_resources(user),
                     model_settings={"whisper_model": whisper_model, "ollama_model": ollama_model},
-                    saved=False, error=str(exc), status_code=422)
+                    saved=False, error=str(exc), status_code=422, bandit=bandit_install.status(can_install=True))
     return RedirectResponse("/admin/models?saved=true", status_code=303)
 
 

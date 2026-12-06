@@ -19,7 +19,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from .system import (
-    CREATE_NO_WINDOW, FFMPEG, MODELS, cuda_device_count, executable, model_reference,
+    CREATE_NO_WINDOW, MODELS, cuda_device_count, executable, model_reference,
     ollama_opener, ollama_url, prepare_cuda_dlls, resolve_local_path, stop_subprocess,
 )
 
@@ -433,7 +433,8 @@ class VietnameseTTS:
         tuned_rate = round(sample_rate * 2 ** (pitch / 12))
         filters = f"asetrate={tuned_rate},aresample={sample_rate},atempo={sample_rate / tuned_rate:.8f}"
         command = [
-            FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(source), "-af", filters, str(output)
+            executable("FFMPEG_PATH", "ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-i", str(source), "-af", filters, str(output)
         ]
         self._run(command, "FFmpeg", check=check)
 

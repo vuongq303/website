@@ -60,7 +60,7 @@
     </ul>
   </section>
   <section class="card">
-    {{ heading('sparkles','Mô hình AI') }}
+    {% call heading('sparkles','Mô hình AI') %}<a class="button quiet compact" href="#bandit">BandIt v2 {{ icon('chevron',14) }}</a>{% endcall %}
     <ul class="check-list">
       {{ check('Tách âm thanh', checks.get('separation',{})) }}
       {{ check('Nhận diện lời thoại', checks.get('asr',{})) }}
@@ -90,3 +90,5 @@
     </section>
   {% endif %}
 </div>
+
+{% include 'fragments/bandit_install.html' %}

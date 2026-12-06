@@ -1,0 +1,53 @@
+{% from 'macros.html' import heading, icon, seconds %}
+{% set current = bandit|default({}, true) %}
+{% set state = current.get('state', '') %}
+{% set views = {
+  'missing': ('warning', 'Chưa cài đặt'),
+  'checking': ('warning', 'Đang kiểm tra'),
+  'queued': ('warning', 'Đang chờ cài đặt'),
+  'downloading': ('warning', 'Đang tải'),
+  'installing': ('warning', 'Đang cài đặt'),
+  'verifying': ('warning', 'Đang xác minh'),
+  'ready': ('pass', 'Sẵn sàng'),
+  'failed': ('failed', 'Cài đặt thất bại')
+} %}
+{% set kind, label = views.get(state, ('unknown', 'Đang kiểm tra')) %}
+{% set busy = state in ('checking', 'queued', 'downloading', 'installing', 'verifying') %}
+{% set downloading = state == 'downloading' %}
+{% set saved_bytes = state in ('missing', 'failed') and current.get('bytes_downloaded', 0) and current.bytes_downloaded > 0 %}
+<section class="card bandit-card{% if bandit_compact|default(false) %} bandit-compact{% endif %}" id="bandit" data-bandit data-state="{{ state }}" data-authenticated="{{ 'true' if user else 'false' }}">
+  {% call heading('wave','BandIt v2') %}
+    <span class="check-badge check-{{ kind }}" data-bandit-badge aria-live="polite"><i></i><span>{{ label }}</span></span>
+  {% endcall %}
+  <p class="bandit-description">Tách lời thoại, nhạc nền và hiệu ứng từ đường âm thanh đã trộn.</p>
+  <p class="job-notice" data-bandit-message>{% if current.get('message') and current.message != current.get('error') %}{{ current.message }}{% elif not user and database_ready|default(false) %}Đăng nhập để xem chi tiết cài đặt.{% endif %}</p>
+
+  <div class="bandit-meter" data-bandit-meter{% if not busy %} hidden{% endif %}>
+    <div class="progress-head">
+      <strong data-bandit-phase>{{ label }}</strong>
+      <span data-bandit-percent>{% if downloading and current.get('percent') is number %}{{ '%g'|format(current.percent) }}%{% endif %}</span>
+    </div>
+    <progress data-bandit-progress max="100" aria-label="Tiến độ cài đặt BandIt"{% if downloading and current.get('percent') is number %} value="{{ current.percent }}"{% endif %}></progress>
+  </div>
+  <p class="bandit-metrics" data-bandit-metrics{% if not downloading and not saved_bytes %} hidden{% endif %}>
+    {% if saved_bytes %}
+      Đã giữ {{ current.bytes_downloaded | filesizeformat(true) }}
+    {% elif downloading %}
+      {% if current.get('bytes_downloaded') is number %}Đã tải {{ current.bytes_downloaded | filesizeformat(true) }}{% if current.get('total_bytes') is number %} / {{ current.total_bytes | filesizeformat(true) }}{% else %} · Chưa xác định tổng dung lượng{% endif %}{% endif %}
+      {% if current.get('speed_bytes_per_second') is number %} · {{ current.speed_bytes_per_second | filesizeformat(true) }}/s{% endif %}
+      {% if current.get('eta_seconds') is number %} · Còn khoảng {{ seconds(current.eta_seconds) }}{% endif %}
+    {% endif %}
+  </p>
+  {% if user %}
+    <p class="error-line" data-bandit-error role="alert"{% if not current.get('error') %} hidden{% endif %}>{{ current.get('error') or '' }}</p>
+    <div class="action-row">
+      <button class="button primary" type="button" data-bandit-install{% if busy or not state or state == 'ready' or current.get('can_install') is sameas false %} disabled{% endif %}{% if state == 'ready' %} hidden{% endif %}>
+        {{ icon('download',17) }} <span>{{ 'Thử lại cài đặt' if state == 'failed' else 'Cài đặt BandIt' }}</span>
+      </button>
+      <button class="button quiet compact" type="button" data-bandit-refresh>{{ icon('refresh',15) }} Kiểm tra trạng thái</button>
+    </div>
+    <noscript><p class="job-notice">Bật JavaScript để theo dõi tiến độ và gửi yêu cầu cài đặt.</p></noscript>
+  {% elif database_ready|default(false) and state != 'ready' %}
+    <a href="/login" class="button secondary compact bandit-login">Đăng nhập</a>
+  {% endif %}
+</section>

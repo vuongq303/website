@@ -12,13 +12,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from urllib.parse import quote, urlsplit
-from urllib.request import urlopen
+from urllib.parse import urlsplit
 
 from .desktop import ROOT, executable, local_json, local_ollama, settings_path
 
 
-BANDIT_REVISION = "d5563d9031e95fdaa3e5a73d5020b9a0df61adb6"
 WHISPER_REPOS = {
     name: f"Systran/faster-whisper-{name}"
     for name in ("tiny", "base", "small", "medium", "large-v2", "large-v3")
@@ -170,75 +168,22 @@ def install_ollama() -> None:
         raise RuntimeError(f"Không xác minh được các blob của {model}. Kiểm tra đường dẫn OLLAMA_MODELS.")
 
 
-def download_bandit(name: str, checkpoint: Path) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]+\.ckpt", name):
-        raise ValueError("BandItFile phải là tên tệp .ckpt trong bản ghi Zenodo chính thức.")
-    base = "https://zenodo.org"
-    with urlopen(f"{base}/api/records/12701995/files", timeout=30) as response:
-        candidates = json.load(response)["entries"]
-    entry = next((item for item in candidates if item["key"] == name), None)
-    if not entry or not re.fullmatch(r"(?:md5:[0-9a-fA-F]{32}|sha256:[0-9a-fA-F]{64})", entry.get("checksum", "")):
-        raise RuntimeError("Không tìm thấy checksum công bố cho tệp BandIt đã chọn.")
-    algorithm, expected = entry["checksum"].lower().split(":", 1)
-    with tempfile.TemporaryDirectory(prefix=".bandit-", dir=checkpoint.parent) as temporary:
-        downloaded = Path(temporary) / "model.ckpt"
-        with urlopen(f"{base}/records/12701995/files/{quote(name)}?download=1", timeout=90) as source, downloaded.open("wb") as output:
-            shutil.copyfileobj(source, output, 1024 * 1024)
-        if (downloaded.stat().st_size != entry["size"] or digest_file(downloaded, algorithm) != expected):
-            raise RuntimeError("Checksum BandIt tải về không khớp với hồ sơ chính thức.")
-        sha256 = digest_file(downloaded, "sha256")
-        downloaded.replace(checkpoint)
-        return sha256
+def install_bandit() -> None:
+    from backend.bandit_install import install
 
-
-def install_bandit(filename: str | None, sha256: str | None, models: Path) -> None:
-    source = settings_path("VIDEO_TRANSLATOR_BANDIT_SOURCE", str(models / "bandit-v2" / "source"))
-    checkpoint = settings_path("VIDEO_TRANSLATOR_BANDIT_CHECKPOINT", str(models / "bandit-v2" / "model.ckpt"))
-    git = shutil.which("git")
-    if not git:
-        raise RuntimeError("Cần Git để lấy revision BandIt chính thức. Chạy install.bat.")
-    source.parent.mkdir(parents=True, exist_ok=True)
-    if not source.exists():
-        with tempfile.TemporaryDirectory(prefix=".bandit-source-", dir=source.parent) as temporary:
-            clone = Path(temporary) / "source"
-            subprocess.run([git, "clone", "--no-checkout", "https://github.com/kwatcharasupat/bandit-v2.git", clone], check=True)
-            subprocess.run([git, "-C", clone, "checkout", "--detach", BANDIT_REVISION], check=True)
-            clone.rename(source)
-    revision = subprocess.check_output([git, "-C", source, "rev-parse", "HEAD"], text=True).strip()
-    if revision != BANDIT_REVISION or not (source / "configs/models/bandit-mus64.yaml").is_file():
-        raise RuntimeError(f"Cần revision BandIt {BANDIT_REVISION}.")
-    checkpoint.parent.mkdir(parents=True, exist_ok=True)
-    record = checkpoint.with_suffix(checkpoint.suffix + ".sha256")
-    if checkpoint.is_file():
-        recorded_hash = (record.read_text(encoding="utf-8").split() or [""])[0] if record.is_file() else None
-        expected = sha256 or recorded_hash
-        if not expected or not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
-            raise RuntimeError("Cần BanditSHA256 hoặc file model.ckpt.sha256 cho checkpoint BandIt đã nhập.")
-        if digest_file(checkpoint, "sha256") != expected.lower():
-            raise RuntimeError("SHA-256 của checkpoint BandIt không khớp.")
-    else:
-        if not filename:
-            raise RuntimeError("BandIt cần checkpoint musical-64 DnR v3 từ Zenodo 12701995. Xem docs/models.md.")
-        expected = download_bandit(filename, checkpoint)
-    record.write_text(expected.lower() + "\n", encoding="utf-8")
-    print("Đã xác minh checkpoint BandIt.")
+    install()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--skip-bandit", action="store_true")
-    parser.add_argument("--bandit-file")
-    parser.add_argument("--bandit-sha256")
+    bandit = parser.add_mutually_exclusive_group()
+    bandit.add_argument("--skip-bandit", action="store_true", help="Bỏ qua BandIt khi tải các mô hình còn lại.")
+    bandit.add_argument("--bandit-only", action="store_true", help="Chỉ tải và xác minh checkpoint BandIt v2 chính thức.")
     parser.add_argument("--piper", action="store_true")
     parser.add_argument("--diarization", action="store_true")
     args = parser.parse_args()
     os.chdir(ROOT)
     os.environ["HF_HUB_OFFLINE"] = "0"
-    models = settings_path("VIDEO_TRANSLATOR_MODELS", "models")
-    size = os.getenv("WHISPER_SIZE", "small")
-    if size not in WHISPER_REPOS:
-        parser.error("WHISPER_SIZE cần là tiny, base, small, medium, large-v2 hoặc large-v3.")
-
     failures = []
 
     def provision(name, install, *parameters, **options):
@@ -251,6 +196,16 @@ def main() -> int:
                 message = message.replace(token, "[đã ẩn]")
             print(f"{name}: {message}", file=sys.stderr)
 
+    if args.bandit_only:
+        if args.piper or args.diarization:
+            parser.error("--bandit-only dùng riêng với BandIt. Bỏ cờ này để tải thêm Piper hoặc Community-1.")
+        provision("BandIt", install_bandit)
+        return int(bool(failures))
+
+    models = settings_path("VIDEO_TRANSLATOR_MODELS", "models")
+    size = os.getenv("WHISPER_SIZE", "small")
+    if size not in WHISPER_REPOS:
+        parser.error("WHISPER_SIZE cần là tiny, base, small, medium, large-v2 hoặc large-v3.")
     whisper = settings_path("WHISPER_MODEL", str(models / "whisper" / size))
     provision("Faster-Whisper", install_hf, WHISPER_REPOS[size], whisper,
               {"config.json", "model.bin", "tokenizer.json"}, include_all=True)
@@ -274,7 +229,7 @@ def main() -> int:
     else:
         print("Community-1 cần quyền truy cập Hugging Face. Dùng download_models.bat -Diarization khi cần.")
     if not args.skip_bandit:
-        provision("BandIt", install_bandit, args.bandit_file, args.bandit_sha256, models)
+        provision("BandIt", install_bandit)
     return int(bool(failures))
 
 
