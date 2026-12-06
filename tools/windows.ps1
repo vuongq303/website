@@ -102,6 +102,18 @@ function Select-TorchVariant {
     return 'cpu'
 }
 
+function Write-ApplicationShortcut {
+    $pythonw = Join-Path $repository '.venv\Scripts\pythonw.exe'
+    if (-not (Test-Path -LiteralPath $pythonw)) { throw 'Missing pythonw.exe in .venv. Reinstall Python 3.11 for Windows.' }
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut((Join-Path $repository 'VietDub Studio.lnk'))
+    $shortcut.TargetPath = $pythonw
+    $shortcut.Arguments = '"' + (Join-Path $repository 'start.pyw') + '"'
+    $shortcut.WorkingDirectory = $repository
+    $shortcut.Description = 'Open VietDub Studio'
+    $shortcut.Save()
+}
+
 function Install-Website {
     $variant = Select-TorchVariant
     $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($repository))
@@ -144,7 +156,8 @@ function Install-Website {
         Write-Warning "Optional processing tool check: $_"
     }
     Invoke-Checked $venv @('-m', 'tools.desktop', 'check')
-    Write-Host 'Python environment installed. Review the statuses above, then run start.bat.'
+    Write-ApplicationShortcut
+    Write-Host 'Python environment installed. Open VietDub Studio.lnk to start the application.'
 }
 
 try {
@@ -168,11 +181,15 @@ try {
         }
         'Stop' { Invoke-Checked $venv @('-m', 'tools.desktop', 'stop') }
         'Update' {
-            $live = & $venv -c 'from tools.desktop import current_instance; print(bool(current_instance()))'
+            $previousWindow = & $venv -c "from tools.desktop import current_instance; active = current_instance(); print(active.get('window_status', 'idle') if active else 'stopped')"
             if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the managed instance.' }
             Invoke-Checked $venv @('-m', 'tools.desktop', 'stop')
             Install-Website
-            if ($live -eq 'True') { Invoke-Checked $venv @('-m', 'tools.desktop', 'start', '--no-browser') }
+            if ($previousWindow -ne 'stopped') {
+                $arguments = @('-m', 'tools.desktop', 'start')
+                if ($previousWindow -notin @('open', 'opening')) { $arguments += '--no-browser' }
+                Invoke-Checked $venv $arguments
+            }
         }
         'Backup' { Invoke-Checked $venv @('-m', 'tools.desktop', 'backup') }
     }

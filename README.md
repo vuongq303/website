@@ -41,20 +41,21 @@ Chạy `install.bat` để tạo `.venv`, cài bộ thư viện đã cố địn
 ```powershell
 .\install.bat
 .\check_system.bat
-.\start.bat
 ```
 
-`start.bat` mở `http://127.0.0.1:8000` sau khi xác nhận Uvicorn đã phản hồi. Worker bắt đầu khi kết nối MySQL, schema, thư mục lưu trữ, FFmpeg và FFprobe đã qua kiểm tra. Khi các điều kiện này chưa đủ, trang `/system` hiển thị nguyên nhân và cách xử lý.
+Sau khi cài, mở **VietDub Studio.lnk** trong thư mục dự án. Bạn cũng có thể mở `start.pyw` nếu Windows đã liên kết đuôi `.pyw` với Python. Trình khởi động dùng `pythonw.exe` để hiển thị cửa sổ ứng dụng Edge hoặc Chrome tại `http://127.0.0.1:8000`. `start.bat` vẫn mở cùng ứng dụng, với một thoáng cửa sổ CMD ban đầu có thể xuất hiện do cách Windows mở tệp BAT. Khi cần chạy máy chủ từ terminal và xem chẩn đoán, dùng `start.bat -NoBrowser`.
+
+Cửa sổ ứng dụng mở sau khi Uvicorn phản hồi. Worker bắt đầu khi kết nối MySQL, schema, thư mục lưu trữ, FFmpeg và FFprobe đã qua kiểm tra. Khi các điều kiện này chưa đủ, trang `/system` hiển thị nguyên nhân và cách xử lý.
 
 `download_models.bat` chuẩn bị mô hình AI, tải checkpoint BandIt v2 chính thức `checkpoint-multi.ckpt` và đối chiếu MD5 đã ghim. Dùng `download_models.bat -BanditOnly` để chỉ cài BandIt. Người đã đăng nhập có thể bấm **Cài đặt BandIt** tại `/system`, theo dõi tiến trình và bấm thử lại để dùng phần đã tải. VietDub đánh dấu BandIt sẵn sàng sau khi tách được ba đường của mẫu âm thanh kiểm tra. Với video đã có đường thoại, nhạc và hiệu ứng riêng, dùng `download_models.bat -SkipBandit`. [Mô hình, giấy phép và kiểm tra toàn vẹn](docs/models.md)
 
 Để cập nhật nhóm mô hình giọng đọc và nhận diện người nói, chạy `download_models.bat -TtsOnly`. VietDub ưu tiên VieNeu-TTS v3 Turbo 48 kHz khi đã cài đủ trọng số, sau đó chọn Piper VAIS 1000 medium nếu VieNeu chưa sẵn sàng. Hệ thống tự chọn giọng và nhịp đọc dựa trên lời thoại. [Cài giọng neural và giấy phép](docs/models.md#giọng-việt-neural)
 
-Ứng dụng kiểm tra lại nếu dịch vụ MySQL khởi động muộn. Sau khi sửa giá trị trong `.env`, dùng `stop.bat` rồi `start.bat` để nạp cấu hình mới.
+Ứng dụng kiểm tra lại nếu dịch vụ MySQL khởi động muộn. Sau khi sửa giá trị trong `.env`, đóng rồi mở lại ứng dụng để nạp cấu hình mới.
 
-`stop.bat` yêu cầu web và worker lưu trạng thái rồi kết thúc. Script nhận diện đúng phiên đã khởi động bằng `start.bat`. `update.bat` cập nhật môi trường cho mã nguồn đang có và khởi động lại nếu trước đó ứng dụng đang chạy. `backup.bat` dừng tạm phiên đang chạy, tạo `database.sql` và `media.tar.gz` trong `backups/`, rồi khởi động lại. Để sao lưu, cần `mysqldump` trong `PATH` hoặc `MYSQLDUMP_PATH` trong `.env`.
+Đóng cửa sổ VietDub để worker lưu checkpoint và dừng cùng web server và các tiến trình phụ trợ của phiên đó. Có thể yêu cầu dừng bằng `stop.bat` nếu đang chạy từ terminal. `update.bat` cập nhật môi trường cho mã nguồn đang có và khởi động lại phiên đang chạy. `backup.bat` dừng tạm phiên đang chạy, tạo `database.sql` và `media.tar.gz` trong `backups/`, rồi khởi động lại. Để sao lưu, cần `mysqldump` trong `PATH` hoặc `MYSQLDUMP_PATH` trong `.env`.
 
-Khi cần xem lỗi trực tiếp, dừng phiên do `start.bat` quản lý rồi chạy hai lệnh ở hai cửa sổ terminal riêng. Dừng từng tiến trình bằng `Ctrl+C` trong cửa sổ tương ứng.
+Khi cần chạy trực tiếp để gỡ lỗi, dừng phiên VietDub đang được quản lý rồi chạy hai lệnh ở hai cửa sổ terminal riêng. Dừng từng tiến trình bằng `Ctrl+C` trong cửa sổ tương ứng.
 
 ```powershell
 .\.venv\Scripts\python.exe -m backend.worker
@@ -77,16 +78,20 @@ Giữ `VIDEO_WORKER_SLOTS=1` cho máy đơn. Mỗi tiến trình worker chạy m
 
 Có thể tạm dừng, tiếp tục, hủy và thử lại từ trang dự án. Worker chờ điểm kiểm tra an toàn khi đang thực hiện một công đoạn. Tệp nguồn, tệp làm việc và tệp xuất nằm trong các thư mục riêng dưới `data/`. Trình phát và tải xuống dùng API kiểm tra quyền truy cập, có hỗ trợ HTTP Range. MySQL lưu tài khoản, metadata, trạng thái, tiến độ và timeline.
 
+Trong **Bản dịch và dòng thời gian**, bạn có thể dùng giọng tự động, đặt mặc định cho video hoặc chọn giọng cho từng câu và nhóm câu. **Nghe thử** dùng nội dung và thiết lập đang chỉnh. **Tạo lại giọng đoạn này** lưu thiết lập và tạo âm thanh riêng để kiểm tra. Khi xuất, VietDub dùng lại các đoạn giọng đã lưu còn phù hợp.
+
 ## Duy trì dữ liệu và chẩn đoán
 
 - **Cập nhật schema**. Sao lưu MySQL và `VIDEO_TRANSLATOR_DATA` trước khi cập nhật. Ứng dụng áp dụng các migration đã biết trong [database/migrations](database/migrations) và giữ dữ liệu hiện có. Migration `0004` bổ sung các cột thời gian thực thi còn thiếu ở bảng `jobs`. Nếu `/system` báo schema sai, xem cột hoặc ràng buộc được chỉ ra và đối chiếu với schema trước khi sửa.
-- **MySQL báo lỗi**. `check_system.bat` dùng `SELECT 1` và kiểm tra schema để phân biệt lỗi cổng dịch vụ, kết nối, tài khoản, database, bảng, quyền và cấu trúc. Cập nhật `.env` rồi chạy `stop.bat` và `start.bat` để tiến trình đọc cấu hình mới.
+- **MySQL báo lỗi**. `check_system.bat` dùng `SELECT 1` và kiểm tra schema để phân biệt lỗi cổng dịch vụ, kết nối, tài khoản, database, bảng, quyền và cấu trúc. Cập nhật `.env` rồi khởi động lại ứng dụng để nạp cấu hình mới.
 - **FFmpeg báo thiếu bộ mã hóa hoặc phụ đề**. Kiểm tra đang dùng bản có `libx264`, `subtitles` với libass và `alimiter`. Bản cài kiểm tra các tính năng này.
 - **Ollama hoặc mô hình chưa sẵn sàng**. Xem `/system`, giữ `OLLAMA_URL` ở máy cục bộ và chạy lại trình tải mô hình nếu cần. Các mô hình được nạp khi công đoạn tương ứng bắt đầu xử lý.
 - **Thiếu dung lượng**. Đổi `VIDEO_TRANSLATOR_DATA` sang ổ còn trống trước khi tạo tác vụ mới. Tác vụ nhiều giờ có thể cần nhiều GB cho các đường WAV và tệp tạm. Sao lưu thư mục hiện có trước khi đổi đường dẫn.
-- **Web hoặc worker không chạy**. Mở `logs/startup.log`, `logs/server.log` và `logs/worker.log`. Nếu đã đặt `VIDEO_TRANSLATOR_LOGS`, đọc các tệp này trong thư mục đã cấu hình. `check_system.bat` cũng kiểm tra cổng 8000, GPU, CUDA, RAM, ổ đĩa và quyền thư mục.
+- **Web hoặc worker không chạy**. Xem **Nhật ký hệ thống** trong phần cài đặt, hoặc đọc các tệp `startup-*.log`, `server-*.log`, `web-*.log` và `worker-*.log` trong `logs/`. Có thể đổi thư mục lưu bằng `VIDEO_TRANSLATOR_LOGS`. `check_system.bat` cũng kiểm tra cổng 8000, GPU, CUDA, RAM, ổ đĩa và quyền thư mục.
 
 `GET /health` trả HTTP 200 khi web server phản hồi. `GET /ready` trả HTTP 200 khi các điều kiện cơ bản để chạy worker đã sẵn sàng, hoặc 503 cùng chi tiết cần khắc phục. Xem heartbeat của worker và trạng thái mô hình tại `/system`.
+
+Quản trị viên có thể lọc, sao chép và xuất nhật ký trong **Cài đặt → Nhật ký hệ thống**. Nhật ký tự xoay vòng. Tác vụ dọn nhật ký áp dụng cho tệp cũ đủ điều kiện sau 30 ngày. Đặt `VIDEO_LOG_LEVEL=DEBUG` trong `.env` rồi khởi động lại khi cần thêm chi tiết chẩn đoán.
 
 Để kiểm tra một bản triển khai mới, bắt đầu với clip 10–30 giây có lời nói rõ. Thử tải lại sau gián đoạn, theo dõi các mốc nhận dạng và dịch, chỉnh một câu, nghe bản dịch rồi xuất MP4. Mở kết quả để đối chiếu độ dài, âm thanh và phụ đề. Lặp lại với BandIt hoặc diarization sau khi mô hình tương ứng đã sẵn sàng, rồi mới thử video dài.
 

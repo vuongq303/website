@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import sys
 import unicodedata
 from functools import lru_cache
 from pathlib import Path
@@ -21,8 +22,37 @@ VIENEU_CODEC_FILES = (
 )
 VIENEU_SAMPLE_RATE = 48_000
 _VOICE_DATA = Path("assets") / "voices_v3_turbo.json"
-_DEFAULT_PRESET = {"name": "Hải Đăng", "gender": "male", "region": "Bắc", "style": "tu_nhien"}
+# Published voice descriptors from the pinned SDK's voices_v3_turbo.json.
+_OFFICIAL_PRESETS = (
+    ("Hải Đăng", "male", "Bắc", "tu_nhien"),
+    ("Adam bựa", "male", "Bắc", "tu_nhien"),
+    ("Trúc Ly", "female", "Bắc", "tu_nhien"),
+    ("Thiện Minh", "male", "Bắc", "doc_truyen"),
+    ("Mai Anh", "female", "Bắc", "tin_tuc"),
+    ("Thùy Dung", "female", "Nam", "tin_tuc"),
+    ("Thiền Tâm Đức", "male", "Bắc", "doc_truyen"),
+    ("Ngọc Huyền", "female", "Bắc", "tu_nhien"),
+    ("Quang Sơn", "male", "Trung", "tu_nhien"),
+    ("Ngọc Trân", "female", "Trung", "tu_nhien"),
+    ("Minh Đức", "male", "Bắc", "tin_tuc"),
+    ("Phạm Tuyên", "male", "Bắc", "tu_nhien"),
+    ("Thái Sơn", "male", "Nam", "doc_truyen"),
+    ("Xuân Vĩnh", "male", "Bắc", "tu_nhien"),
+    ("Thanh Bình", "male", "Bắc", "doc_truyen"),
+    ("Ngọc Linh", "female", "Bắc", "doc_truyen"),
+    ("Đoan Trang", "female", "Bắc", "tu_nhien"),
+    ("Thục Đoan", "female", "Nam", "doc_truyen"),
+    ("Minh Triết", "male", "Nam", "tin_tuc"),
+    ("Mỹ Duyên", "female", "Nam", "doc_truyen"),
+    ("Quỳnh Anh", "female", "Bắc", "doc_truyen"),
+    ("Đức Trí", "male", "Nam", "doc_truyen"),
+    ("Kim Thanh", "female", "Nam", "doc_truyen"),
+    ("Adam", "male", "Nam", "tu_nhien"),
+    ("Quốc Tuấn", "male", "Bắc", "tu_nhien"),
+)
 _REGIONS = {"Bắc": "Miền Bắc", "Trung": "Miền Trung", "Nam": "Miền Nam"}
+_STYLES = {"tu_nhien": "Tự nhiên", "doc_truyen": "Kể chuyện", "tin_tuc": "Tin tức"}
+VIENEU_EMOTIONS = {"laugh": "Cười", "sigh": "Thở dài", "throat-clear": "Hắng giọng"}
 _CUES = re.compile(r"\[(cười|thở dài|hắng giọng)\]", re.IGNORECASE)
 _CONTROLS = str.maketrans({"\u200b": None, "\u2060": None, "\ufeff": None, "\u00a0": " "})
 _DIGITS = ("không", "một", "hai", "ba", "bốn", "năm", "sáu", "bảy", "tám", "chín")
@@ -139,29 +169,35 @@ def vieneu_available(directory: Path | None) -> bool:
         return False
 
 
-def vieneu_voices(directory: Path | None) -> list[dict]:
-    presets, default = _presets()
-    available = vieneu_available(directory)
-    if not presets:
-        presets = {_DEFAULT_PRESET["name"]: _DEFAULT_PRESET}
-        default = _DEFAULT_PRESET["name"]
-    names = sorted(presets, key=lambda name: (name != default, presets[name].get("featured") or 999))
-    return [
-        {
+def vieneu_voices(directory: Path | None, *, include_downloadable: bool = False) -> list[dict]:
+    presets, _ = _presets()
+    assets_ready = vieneu_available(directory)
+    can_download = directory is not None and (bool(presets) or (not getattr(sys, "frozen", False) and sys.prefix != sys.base_prefix))
+    voices = []
+    for name, gender, region, style in _OFFICIAL_PRESETS:
+        installed = assets_ready and name in presets
+        if not installed and not (include_downloadable and can_download):
+            continue
+        voices.append({
             "id": _preset_id(name),
             "name": name,
-            "gender": presets[name].get("gender") or "unknown",
-            "region": _REGIONS.get(presets[name].get("region"), "Việt Nam"),
-            "description": presets[name].get("description", ""),
+            "language": "vi",
+            "gender": gender,
+            "region": _REGIONS[region],
+            "style": _STYLES[style],
+            "age": None,
+            "timbre": None,
+            "description": presets.get(name, {}).get("description") or _STYLES[style],
             "engine": "vieneu",
             "quality": "neural",
             "automatic": True,
-            "available": available,
+            "available": installed,
+            "availability": "installed" if installed else "downloadable",
             "sample_rate": VIENEU_SAMPLE_RATE,
             "emotion_cues": True,
-        }
-        for name in names
-    ]
+            "emotion_options": [{"id": key, "label": label} for key, label in VIENEU_EMOTIONS.items()],
+        })
+    return voices
 
 
 class VieNeuPresets:

@@ -6,6 +6,7 @@ import bisect
 import hashlib
 import importlib.util
 import json
+import logging
 import math
 import os
 import shutil
@@ -20,11 +21,12 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from .system import (
-    CREATE_NO_WINDOW, MODELS, cuda_device_count, executable, model_reference,
+    CREATE_NO_WINDOW, MODELS, ROOT, cuda_device_count, executable, model_reference,
     ollama_opener, ollama_url, prepare_cuda_dlls, resolve_local_path, stop_subprocess,
 )
 from .tts_models import (
-    VIENEU_SAMPLE_RATE, VIENEU_VERSION, VieNeuPresets, spoken_text, vieneu_available, vieneu_files, vieneu_voices,
+    VIENEU_EMOTIONS, VIENEU_SAMPLE_RATE, VIENEU_VERSION, VieNeuPresets, spoken_text, vieneu_available, vieneu_files,
+    vieneu_voices,
 )
 
 
@@ -38,6 +40,7 @@ class _RetryOnCPU(AIError):
 
 Progress = Callable[[float], None]
 Check = Callable[[], None]
+_LOGGER = logging.getLogger(__name__)
 
 
 def _free_torch_cache() -> None:
@@ -301,10 +304,12 @@ class OllamaClient:
 
 
 _PIPER_VOICES = (
-    ("vi_VN-vais1000-medium", "VAIS 1000", True),
-    ("vi_VN-25hours_single-low", "25hours Single", False),
-    ("vi_VN-vivos-x_low", "VIVOS", False),
+    ("vi_VN-vais1000-medium", "VAIS 1000", True, 22_050, "CC BY 4.0"),
+    ("vi_VN-25hours_single-low", "25hours Single", False, 16_000, None),
+    ("vi_VN-vivos-x_low", "VIVOS", False, 16_000, "CC BY-NC-SA 4.0"),
 )
+_VIVOS = "vi_VN-vivos-x_low"
+_DOWNLOADABLE_PIPER = {"vi_VN-vais1000-medium", _VIVOS}
 
 _ESPEAK_VOICES = (
     ("espeak-vi-north-female", "Bắc · Nữ", "female", "Miền Bắc", "vi+f3"),
@@ -349,13 +354,36 @@ class VietnameseTTS:
             return False
 
     def _piper_sample_rate(self, voice: str) -> int | None:
+        audio = self._piper_config(voice).get("audio", {})
+        try:
+            return int(audio["sample_rate"])
+        except (KeyError, ValueError, TypeError):
+            return None
+
+    def _piper_config(self, voice: str) -> dict:
         files = self._piper_files(voice)
         try:
             if files:
                 with files[1].open(encoding="utf-8") as handle:
-                    return int(json.load(handle)["audio"]["sample_rate"])
-        except (OSError, ValueError, KeyError, TypeError):
+                    config = json.load(handle)
+                    if isinstance(config, dict):
+                        return config
+        except (OSError, ValueError, TypeError):
             pass
+        return {}
+
+    @staticmethod
+    def _piper_selection(voice: str) -> tuple[str, int | None] | None:
+        if voice == _VIVOS:
+            return _VIVOS, 0
+        if voice.startswith(f"{_VIVOS}--"):
+            index = voice.removeprefix(f"{_VIVOS}--")
+            if index.isascii() and index.isdecimal() and 1 <= len(index) <= 2:
+                speaker = int(index)
+                if 1 <= speaker <= 64 and str(speaker) == index:
+                    return _VIVOS, speaker
+        if any(voice == item[0] for item in _PIPER_VOICES):
+            return voice, None
         return None
 
     @staticmethod
@@ -371,31 +399,61 @@ class VietnameseTTS:
                     return str(candidate)
         return None
 
-    def voices(self) -> list[dict]:
-        espeak_available = self._espeak_binary() is not None
-        piper_voices = [
-            {
-                "id": voice, "name": name, "gender": "unknown", "region": "Việt Nam", "engine": "piper",
-                "quality": "neural", "automatic": automatic, "available": self._piper_installed(voice),
-                "sample_rate": self._piper_sample_rate(voice), "emotion_cues": False,
+    def _piper_voices(self, include_downloadable: bool) -> list[dict]:
+        has_runtime = self.voice_dir is not None and importlib.util.find_spec("piper_tts") is not None
+        voices = []
+        for model, name, automatic, nominal_rate, license_name in _PIPER_VOICES:
+            installed = self._piper_installed(model)
+            if not installed and not (include_downloadable and has_runtime and model in _DOWNLOADABLE_PIPER):
+                continue
+            base = {
+                "id": model, "name": name, "model_id": model, "language": "vi", "gender": "unknown",
+                "region": "Việt Nam", "style": None, "age": None, "timbre": None, "engine": "piper",
+                "quality": "neural", "automatic": automatic, "available": installed,
+                "availability": "installed" if installed else "downloadable",
+                "sample_rate": self._piper_sample_rate(model) or nominal_rate,
+                "emotion_cues": False, "emotion_options": [], "data_license": license_name,
             }
-            for voice, name, automatic in _PIPER_VOICES
-        ]
-        espeak_voices = [
+            if model != _VIVOS:
+                voices.append(base)
+                continue
+            if not installed:
+                voices.append({**base, "description": "65 giọng từ dữ liệu VIVOS (phi thương mại)."})
+                continue
+            config = self._piper_config(model)
+            count, speakers = config.get("num_speakers"), config.get("speaker_id_map")
+            if type(count) is not int or count < 1 or not isinstance(speakers, dict):
+                voices.append(base)
+                continue
+            ids = {index: label for label, index in speakers.items() if type(index) is int and 0 <= index < min(65, count)}
+            if not ids:
+                voices.append(base)
+            for speaker, label in sorted(ids.items()):
+                voices.append({
+                    **base, "id": f"{model}--{speaker}" if speaker else model, "name": f"VIVOS · {label}",
+                    "speaker_id": speaker, "description": "Giọng VIVOS từ dữ liệu phi thương mại.",
+                })
+        return voices
+
+    def voices(self, *, include_downloadable: bool = False) -> list[dict]:
+        legacy = [
             {
-                "id": voice, "name": f"{name} (eSpeak NG)", "gender": gender, "region": region,
-                "engine": "espeak-ng", "quality": "legacy", "automatic": False, "available": espeak_available,
-                "sample_rate": None, "emotion_cues": False,
+                "id": voice, "name": f"{name} (eSpeak NG)", "language": "vi", "gender": gender, "region": region,
+                "style": None, "age": None, "timbre": None, "description": "Giọng cổ điển cho dự án tương thích.",
+                "engine": "espeak-ng", "quality": "legacy", "automatic": False, "available": True,
+                "availability": "installed", "sample_rate": None, "emotion_cues": False, "emotion_options": [],
             }
             for voice, name, gender, region, _ in _ESPEAK_VOICES
-        ]
+        ] if self._espeak_binary() else []
         return sorted(
-            vieneu_voices(self.vieneu_dir) + piper_voices + espeak_voices,
+            vieneu_voices(self.vieneu_dir, include_downloadable=include_downloadable)
+            + self._piper_voices(include_downloadable) + legacy,
             key=lambda voice: (not voice["available"], not voice["automatic"], voice["quality"] != "neural"),
         )
 
-    def cache_key(self, voice: str) -> str:
-        if voice not in self._cache_keys:
+    def cache_key(self, voice: str, *, revision: str = "tts-4") -> str:
+        key = (voice, revision)
+        if key not in self._cache_keys:
             from .media import speech_timing_identity
 
             if voice.startswith("vieneu-"):
@@ -404,7 +462,8 @@ class VietnameseTTS:
                 binary = self._espeak_binary()
                 files, engine = (Path(binary),) if binary else (), "espeak-ng"
             else:
-                files, engine = self._piper_files(voice), "piper-1.9"
+                selected = self._piper_selection(voice)
+                files, engine = self._piper_files(selected[0]) if selected else (), "piper-1.9"
             stamps = []
             for path in files:
                 try:
@@ -412,9 +471,70 @@ class VietnameseTTS:
                     stamps.append((str(path), info.st_size, info.st_mtime_ns))
                 except OSError:
                     stamps.append((str(path), None, None))
-            payload = json.dumps(["tts-3", engine, voice, stamps, speech_timing_identity()], ensure_ascii=False)
-            self._cache_keys[voice] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-        return self._cache_keys[voice]
+            payload = json.dumps([revision, engine, voice, stamps, speech_timing_identity()], ensure_ascii=False)
+            self._cache_keys[key] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return self._cache_keys[key]
+
+    def ensure_voice(self, voice: str, *, progress: Callable[[str], None] | None = None, check: Check | None = None) -> dict:
+        catalog = {item["id"]: item for item in self.voices(include_downloadable=True)}
+        selected = self._piper_selection(voice)
+        profile = catalog.get(voice)
+        if profile is None and selected and selected[0] == _VIVOS:
+            base = catalog.get(_VIVOS)
+            if base is not None and not base["available"]:
+                profile = base
+        if profile is None:
+            raise AIError("Giọng đã chọn chưa có mô hình tương thích. Hãy chọn một giọng trong danh mục.")
+        if profile["available"]:
+            return profile
+
+        if check:
+            check()
+        if progress:
+            progress(f"Đang tải mô hình giọng {profile['name']}.")
+        _LOGGER.info("Bắt đầu tải mô hình giọng %s (%s)", voice, profile["engine"])
+        try:
+            if selected:
+                from tools.models_setup import install_piper_voice
+
+                install_piper_voice(selected[0], self.voice_dir, check=check)
+            else:
+                self._install_vieneu(check)
+        except (OSError, RuntimeError, ValueError) as error:
+            from tools.desktop import redact
+
+            _LOGGER.warning("Tải mô hình giọng %s thất bại (%s)", voice, type(error).__name__)
+            raise AIError(f"Không tải được mô hình giọng {profile['name']}: {redact(str(error))}") from error
+        importlib.invalidate_caches()
+        self._cache_keys.clear()
+        ready = next((item for item in self.voices() if item["id"] == voice), None)
+        if ready is None:
+            raise AIError("Mô hình đã tải nhưng giọng đã chọn chưa sẵn sàng. Kiểm tra tệp và phiên bản thư viện.")
+        if progress:
+            progress(f"Đã tải và xác minh mô hình giọng {ready['name']}.")
+        _LOGGER.info("Đã xác minh mô hình giọng %s (%s)", voice, ready["engine"])
+        return ready
+
+    def _install_vieneu(self, check: Check | None) -> None:
+        if getattr(sys, "frozen", False):
+            from tools.models_setup import install_vieneu
+
+            # Frozen workers already contain the SDK and cannot launch pip.
+            previous = os.environ.get("HF_HUB_OFFLINE")
+            os.environ["HF_HUB_OFFLINE"] = "0"
+            try:
+                install_vieneu(MODELS, target=self.vieneu_dir)
+            finally:
+                if previous is None:
+                    os.environ.pop("HF_HUB_OFFLINE", None)
+                else:
+                    os.environ["HF_HUB_OFFLINE"] = previous
+            return
+        self._run(
+            [sys.executable, "-m", "tools.models_setup", "--vieneu-only"], "VieNeu-TTS", check=check,
+            cwd=ROOT, environment={**os.environ, "VIENEU_MODEL_DIR": str(self.vieneu_dir)}, timeout=7_200,
+            operation="tải mô hình",
+        )
 
     def synthesize(
         self,
@@ -424,29 +544,48 @@ class VietnameseTTS:
         *,
         rate: float = 1.0,
         pitch: float = 0.0,
+        emotion: str | None = None,
         check: Check | None = None,
     ) -> None:
         use_vieneu = voice.startswith("vieneu-")
         text = spoken_text(text, support_cues=use_vieneu)
         if not text:
             raise AIError("Cần có văn bản để tạo giọng nói.")
+        if emotion not in {None, "", "neutral"}:
+            if not use_vieneu or emotion not in VIENEU_EMOTIONS:
+                raise AIError("Giọng đã chọn không hỗ trợ hiệu ứng cảm xúc này.")
+            cue = f"[{VIENEU_EMOTIONS[emotion].lower()}]"
+            if cue not in text:
+                if text.endswith(".") and not text.endswith("..."):
+                    text = text[:-1]
+                text += f" {cue}."
         if not 0.5 <= rate <= 2.0 or not -12.0 <= pitch <= 12.0:
             raise AIError("Tốc độ từ 0,5 đến 2 lần và cao độ từ -12 đến 12 bán cung.")
         if check:
             check()
         target = Path(output_path)
         target.parent.mkdir(parents=True, exist_ok=True)
+        started = time.monotonic()
+        selected = self._piper_selection(voice)
         with tempfile.TemporaryDirectory(dir=target.parent) as directory:
             original = Path(directory) / "speech.wav"
-            if use_vieneu:
-                self._synthesize_vieneu(text, voice, original, check)
-            elif any(preset[0] == voice for preset in _PIPER_VOICES):
-                self._synthesize_piper(text, voice, original, rate)
-            else:
-                espeak_voice = next((preset[4] for preset in _ESPEAK_VOICES if preset[0] == voice), None)
-                if espeak_voice is None:
-                    raise AIError(f"Giọng tiếng Việt không hợp lệ: {voice}.")
-                self._synthesize_espeak(text, espeak_voice, original, rate, check)
+            if use_vieneu and not any(profile["id"] == voice for profile in vieneu_voices(self.vieneu_dir)):
+                raise AIError("Giọng VieNeu đã chọn chưa sẵn sàng.")
+            espeak_voice = next((preset[4] for preset in _ESPEAK_VOICES if preset[0] == voice), None)
+            if not (use_vieneu or selected or espeak_voice):
+                raise AIError("Giọng tiếng Việt đã chọn không hợp lệ.")
+            provider = "vieneu" if use_vieneu else "piper" if selected else "espeak-ng"
+            _LOGGER.debug("Bắt đầu tổng hợp giọng %s (%s)", voice, provider)
+            try:
+                if use_vieneu:
+                    self._synthesize_vieneu(text, voice, original, check)
+                elif selected:
+                    self._synthesize_piper(text, *selected, original, rate)
+                else:
+                    self._synthesize_espeak(text, espeak_voice, original, rate, check)
+            except (AIError, OSError) as error:
+                _LOGGER.warning("Tổng hợp giọng %s (%s) thất bại (%s)", voice, provider, type(error).__name__)
+                raise
             if check:
                 check()
 
@@ -460,6 +599,7 @@ class VietnameseTTS:
             if check:
                 check()
             original.replace(target)
+        _LOGGER.info("Tổng hợp giọng %s (%s) hoàn tất sau %.2f giây", voice, provider, time.monotonic() - started)
 
     @staticmethod
     def _wave_rate(path: Path) -> int:
@@ -471,7 +611,7 @@ class VietnameseTTS:
         except (OSError, EOFError, wave.Error) as error:
             raise AIError("Bộ tổng hợp giọng nói tạo tệp WAV không hợp lệ.") from error
 
-    def _synthesize_piper(self, text: str, voice: str, output: Path, rate: float) -> None:
+    def _synthesize_piper(self, text: str, voice: str, speaker: int | None, output: Path, rate: float) -> None:
         if self.voice_dir is None:
             raise AIError("PIPER_VOICE_DIR không hợp lệ. Sửa đường dẫn trong .env.")
         if not self._piper_installed(voice):
@@ -484,7 +624,9 @@ class VietnameseTTS:
                 ort.disable_telemetry_events()
                 self._piper_models[voice] = PiperVoice.load(self.voice_dir / f"{voice}.onnx")
             model = self._piper_models[voice]
-            config = SynthesisConfig(length_scale=model.config.length_scale / rate, sentence_silence=0.14, volume=0.90)
+            config = SynthesisConfig(
+                speaker_id=speaker, length_scale=model.config.length_scale / rate, sentence_silence=0.14, volume=0.90,
+            )
             with wave.open(str(output), "wb") as wav_file:
                 model.synthesize_wav(text, wav_file, syn_config=config)
         except Exception as error:
@@ -553,14 +695,17 @@ class VietnameseTTS:
     @staticmethod
     def _run(
         command: list[str], engine: str, *, check: Check | None = None, input_bytes: bytes | None = None,
+        cwd: Path | None = None, environment: dict[str, str] | None = None, timeout: float = 120,
+        operation: str = "tạo âm thanh",
     ) -> None:
         if check:
             check()
-        deadline = time.monotonic() + 120
+        deadline = time.monotonic() + timeout
         try:
             process = subprocess.Popen(
                 command, stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW,
+                cwd=cwd, env=environment,
             )
         except OSError as error:
             raise AIError(f"Không thể chạy {engine}: {error}") from error
@@ -570,7 +715,7 @@ class VietnameseTTS:
                     check()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise AIError(f"{engine} vượt thời hạn tạo âm thanh.")
+                    raise AIError(f"{engine} vượt thời hạn {operation}.")
                 try:
                     _, stderr = process.communicate(input_bytes, timeout=min(0.2, remaining))
                     break
@@ -578,7 +723,7 @@ class VietnameseTTS:
                     input_bytes = None
             if process.returncode:
                 detail = stderr.decode("utf-8", errors="replace").strip()[-2000:]
-                raise AIError(f"{engine} không thể tạo âm thanh: {detail}")
+                raise AIError(f"{engine} không thể {operation}: {detail}")
         finally:
             stop_subprocess(process)
             if process.stderr is not None:

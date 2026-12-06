@@ -2,6 +2,12 @@
 {% from 'macros.html' import capability, gb, heading, icon %}
 {% set page_key = 'settings' %}
 {% set page_title = 'Cài đặt' %}
+{% block scripts %}
+{% if user.role == 'admin' %}
+<link rel="stylesheet" href="/static/system-logs.css">
+<script type="module" src="/static/system-logs.js"></script>
+{% endif %}
+{% endblock %}
 {% block content %}
 <div class="page-heading"><div><h1>Cài đặt</h1><p>Điều chỉnh hiển thị và kiểm tra tài khoản.</p></div></div>
 <section class="card preferences-card">
@@ -22,4 +28,5 @@
     <li><strong>Vai trò</strong><span>{{ 'Quản trị viên' if user.role == 'admin' else 'Người dùng' }}</span></li>
   </ul>
 </section>
+{% if user.role == 'admin' %}{% include 'fragments/system_logs.html' %}{% endif %}
 {% endblock %}

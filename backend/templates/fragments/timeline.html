@@ -5,7 +5,7 @@
   {{ '%02d:%02d:%06.3f' | format(milliseconds // 3600000, (milliseconds // 60000) % 60, (milliseconds % 60000) / 1000) }}
 {%- endmacro %}
 
-{% macro segment_row(line, characters, completed, can_seek) -%}
+{% macro segment_row(line, characters, voice_names, completed, can_seek) -%}
   {%- set speaker = line.get('speaker') or '' -%}
   {%- set speaker_label = characters.get(speaker) or speaker -%}
   {%- set start_label = timeline_time(line.get('start')) -%}
@@ -13,11 +13,12 @@
   {%- set spoken = line.get('spoken_translation') if completed and line.get('spoken_translation') != line.get('translation') else '' -%}
   <li class="segment" data-segment-row="{{ line.get('id', '') }}">
     <div class="segment-head">
+      <input type="checkbox" data-segment-select aria-label="Chọn câu từ {{ start_label }}">
       <button class="icon-button" type="button" data-seek aria-label="Đến vị trí {{ start_label }}" title="Đến vị trí trên video" {% if not can_seek %}disabled{% endif %}>{{ icon('play', 15) }}</button>
       <span class="segment-time" data-segment-time>{{ start_label }} – {{ timeline_time(line.get('end')) }}</span>
       <span class="speaker-chip" data-speaker-label {% if not speaker %}hidden{% endif %}>{{ speaker_label }}</span>
       <span class="warning-chip" data-warning-chip title="{{ warning }}" {% if not warning %}hidden{% endif %}>Cần kiểm tra</span>
-      <button class="button quiet compact segment-more" type="button" data-segment-more aria-expanded="false">Chỉnh thời gian</button>
+      <button class="button quiet compact segment-more" type="button" data-segment-more aria-expanded="false">Thời gian và giọng nói</button>
     </div>
     <div class="segment-lines">
       <label><span>Lời thoại gốc</span><textarea data-line-field="text" aria-label="Lời thoại gốc từ {{ start_label }}" maxlength="16000" rows="2">{{ line.get('text') or '' }}</textarea></label>
@@ -29,7 +30,17 @@
       <label><span>Kết thúc (giây)</span><input data-line-field="end" type="number" min="0.001" step="0.001" value="{{ line.get('end', '') }}"></label>
       <label><span>Tốc độ đọc</span><input data-line-field="rate" type="number" min="0.5" max="2" step="0.01" value="{{ line.get('rate') if line.get('rate') is not none else 1 }}"></label>
       <label><span>Cao độ (bán âm)</span><input data-line-field="pitch" type="number" min="-12" max="12" step="0.1" value="{{ line.get('pitch') if line.get('pitch') is not none else 0 }}"></label>
-      <button class="button quiet compact" type="button" data-voice-preview>Nghe thử giọng</button>
+      <label><span>Âm lượng (%)</span><input data-line-field="volume" type="number" min="0" max="200" step="1" value="{{ ((line.get('volume') if line.get('volume') is not none else 1) * 100) | round(3) }}"></label>
+      <div class="segment-voice-field">
+        <span>Giọng đoạn này</span>
+        <button class="button quiet compact" type="button" data-line-voice aria-haspopup="dialog">{{ voice_names.get(line.get('voice'), 'Giọng chưa sẵn sàng') if line.get('voice') else 'Theo mặc định của video' }}</button>
+      </div>
+      <label data-emotion-control hidden><span>Cảm xúc</span><select data-line-field="emotion" aria-label="Cảm xúc"><option value="">Mặc định</option></select></label>
+      <div class="segment-voice-actions">
+        <button class="button quiet compact" type="button" data-voice-preview>Nghe thử giọng</button>
+        <button class="button secondary compact" type="button" data-voice-regenerate>Tạo lại giọng đoạn này</button>
+      </div>
+      <p class="feed-note segment-voice-result" data-line-voice-result role="status" hidden></p>
       <audio class="tts-preview" data-voice-audio controls preload="none" aria-label="Nghe thử giọng tiếng Việt" hidden></audio>
       <p class="segment-warning" data-segment-warning {% if not warning %}hidden{% endif %}>{{ warning }}</p>
     </div>
@@ -42,7 +53,11 @@
   {% set character_names = {} %}
   {% for person in people %}{% set _ = character_names.update({person.id: person.get('name') or person.id}) %}{% endfor %}
   {% set can_seek = job.get('files', {}).get('source') %}
-  <section class="card timeline-card" id="timeline" data-timeline data-job-id="{{ job.id }}" data-duration="{{ job.get('metadata', {}).get('duration') or '' }}" data-state="{{ job.state }}">
+  {% set catalog = voices|default([],true) %}
+  {% set voice_names = {} %}
+  {% for voice in catalog %}{% set _ = voice_names.update({voice.id:voice.name}) %}{% endfor %}
+  {% set default_voice = timeline.get('voice') %}
+  <section class="card timeline-card" id="timeline" data-timeline data-user-id="{{ user.id if user else '' }}" data-job-id="{{ job.id }}" data-duration="{{ job.get('metadata', {}).get('duration') or '' }}" data-state="{{ job.state }}">
     {% call heading('document', 'Bản dịch và dòng thời gian') %}
       <button class="button secondary compact" type="button" data-save-timeline disabled>Đã lưu</button>
     {% endcall %}
@@ -50,21 +65,33 @@
     {% if not segments %}
       <p class="empty-message">Không có câu thoại để chỉnh sửa.</p>
     {% else %}
+      <div class="timeline-voice-options">
+        <div class="timeline-voice-default"><strong>Giọng mặc định của video</strong>
+          <button class="button quiet compact" type="button" data-project-voice aria-haspopup="dialog">{{ voice_names.get(default_voice, 'Giọng chưa sẵn sàng') if default_voice else 'Tự động theo lời thoại gốc' }}</button>
+        </div>
+        <div class="timeline-voice-batch">
+          <span data-selection-count aria-live="polite" hidden></span>
+          <button class="button quiet compact" type="button" data-select-page>Chọn trang này</button>
+          <button class="button secondary compact" type="button" data-batch-voice aria-haspopup="dialog" disabled>Áp dụng giọng cho đoạn đã chọn</button>
+        </div>
+      </div>
+      <p class="feed-note" role="status" data-voice-status hidden></p>
       <div class="timeline-filters">
         <label><input type="search" data-timeline-search placeholder="Tìm lời thoại hoặc nhân vật" aria-label="Tìm lời thoại hoặc nhân vật"></label>
         <label><input type="checkbox" data-warning-only> Chỉ hiện câu cần kiểm tra</label>
       </div>
       <p class="empty-message" data-timeline-empty hidden>Không tìm thấy lời thoại phù hợp.</p>
       <ol class="timeline-list" data-segment-list>
-        {% for line in segments[:40] %}{{ segment_row(line, character_names, job.state == 'completed', can_seek) }}{% endfor %}
+        {% for line in segments[:40] %}{{ segment_row(line, character_names, voice_names, job.state == 'completed', can_seek) }}{% endfor %}
       </ol>
       <div class="pagination" data-timeline-pages {% if segments | length <= 40 %}hidden{% endif %}>
         <button type="button" class="button quiet compact" data-page-step="-1" aria-label="Trang trước" disabled>Trước</button>
         <span data-page-number aria-live="polite">Trang 1 / {{ ((segments | length) + 39) // 40 }}</span>
         <button type="button" class="button quiet compact" data-page-step="1" aria-label="Trang sau">Sau</button>
       </div>
-      <template data-segment-template>{{ segment_row({}, {}, false, can_seek) }}</template>
-      <template data-timeline-state>{{ {'segments': segments, 'speaker_names': character_names} | tojson }}</template>
+      <template data-segment-template>{{ segment_row({}, {}, {}, false, can_seek) }}</template>
+      {% include 'fragments/voice_picker.html' %}
+      <template data-timeline-state>{{ {'segments': segments, 'speaker_names': character_names, 'voices': catalog, 'voice': default_voice} | tojson }}</template>
     {% endif %}
   </section>
 {% endif %}

@@ -1,0 +1,19 @@
+{% from 'macros.html' import icon %}
+<dialog class="voice-picker card" data-voice-picker aria-labelledby="voice-picker-title">
+  <header class="voice-picker-header">
+    <h3 id="voice-picker-title" data-voice-picker-title>Chọn giọng nói</h3>
+    <button type="button" class="icon-button" data-voice-picker-close aria-label="Đóng danh sách giọng">{{ icon('stop') }}</button>
+  </header>
+  <label class="field"><span>Tìm giọng</span><input type="search" data-voice-search placeholder="Tên giọng, vùng miền hoặc mô tả" autofocus></label>
+  <div class="voice-picker-filters">
+    <label class="field"><span>Giới tính</span><select data-voice-filter="gender" aria-label="Giới tính"><option value="">Tất cả</option></select></label>
+    <label class="field"><span>Ngôn ngữ</span><select data-voice-filter="language" aria-label="Ngôn ngữ"><option value="">Tất cả</option></select></label>
+    <label class="field"><span>Vùng miền</span><select data-voice-filter="region" aria-label="Vùng miền"><option value="">Tất cả</option></select></label>
+  </div>
+  <div class="voice-picker-toolbar">
+    <label class="checkbox-row"><input type="checkbox" data-voice-favorites> <span>Giọng yêu thích</span></label>
+    <button type="button" class="button secondary compact" data-voice-automatic>Tự động</button>
+  </div>
+  <div class="voice-picker-results" data-voice-results></div>
+  <p class="empty-message" data-voice-empty hidden>Không tìm thấy giọng phù hợp.</p>
+</dialog>

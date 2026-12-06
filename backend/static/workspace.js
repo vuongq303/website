@@ -8,6 +8,8 @@ const error = root.querySelector('[data-project-error]');
 let timeline;
 let workspace;
 let signature;
+let latestJob;
+const timelineMemory = { selected: new Set(), expanded: new Set(), audioResults: new Map() };
 let preserveLogs = false;
 let busy = false;
 const previousLevels = new Map();
@@ -17,7 +19,7 @@ function initializeWorkspace() {
   if (next === workspace) return;
   timeline?.destroy();
   workspace = next;
-  timeline = initializeTimeline(workspace.querySelector('[data-timeline]'));
+  timeline = initializeTimeline(workspace.querySelector('[data-timeline]'), timelineMemory);
   const video = workspace.querySelector('[data-source-video]');
   const showVideoError = () => { workspace.querySelector('[data-video-error]').hidden = false; };
   video?.addEventListener('error', showVideoError, { once: true });
@@ -30,12 +32,17 @@ function refreshStatus() {
 }
 
 function receive(job) {
+  latestJob = job;
   refreshStatus();
   const next = JSON.stringify([job.state, Object.keys(job.files || {}).sort().join(','), job.metadata?.width || '', job.metadata?.audio_tracks?.length || 0]);
   if (signature === next || timeline?.isDirty()) return;
   signature = next;
   window.htmx?.trigger(document.body, 'workspace-changed');
 }
+
+root.addEventListener('timeline:idle', () => {
+  if (latestJob) receive(latestJob);
+});
 
 document.addEventListener('htmx:afterSwap', () => {
   initializeWorkspace();

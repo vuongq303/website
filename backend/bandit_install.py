@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -16,7 +17,8 @@ import psutil
 
 from .bandit_download import check_assets, install_assets
 from .bandit_runtime import ensure_dependencies, missing_dependencies, verify_separation
-from .system import CREATE_NO_WINDOW, LOGS, MODELS, ROOT, bandit_assets
+from .runtime_logs import redact, service_logger, stream_process_log
+from .system import CREATE_NO_WINDOW, MODELS, ROOT, bandit_assets, stop_subprocess
 
 
 STATE_DIR = MODELS / "bandit-v2"
@@ -168,23 +170,38 @@ def _pending():
     }
 
 
+def _capture_output(process, logger):
+    try:
+        if process.stdout is not None:
+            with process.stdout as output:
+                stream_process_log(output, logger, level=logging.WARNING)
+    except OSError:
+        logger.warning("Không đọc được đầu ra của trình cài BandIt.")
+    finally:
+        if code := process.wait():
+            logger.warning("Tiến trình cài BandIt kết thúc với mã %s.", code)
+
+
 def start():
     with _lock() as acquired:
         current = status(can_install=True)
         if not acquired or current["state"] == "ready" or current["state"] in ACTIVE:
             return current
-        LOGS.mkdir(parents=True, exist_ok=True)
-        with (LOGS / "bandit-install.log").open("ab") as log:
-            flags = CREATE_NO_WINDOW | (subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
-            process = subprocess.Popen(
-                [sys.executable, "-m", "backend.bandit_install", "--background"],
-                cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                env={**os.environ, "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"},
-                creationflags=flags, start_new_session=os.name != "nt",
-            )
+        logger = service_logger("bandit-install")
+        flags = CREATE_NO_WINDOW | (subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
+        process = subprocess.Popen(
+            [sys.executable, "-m", "backend.bandit_install", "--background"],
+            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env={**os.environ, "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"},
+            encoding="utf-8", errors="replace", creationflags=flags, start_new_session=os.name != "nt",
+        )
+        threading.Thread(target=_capture_output, args=(process, logger), name="bandit-log", daemon=True).start()
         state = {**_pending(), **_identity(process.pid)}
-        _save(state)
-        threading.Thread(target=process.wait, daemon=True).start()
+        try:
+            _save(state)
+        except OSError:
+            stop_subprocess(process)
+            raise
         return _public(state, can_install=True)
 
 
@@ -223,6 +240,7 @@ def _download_event(payload):
 
 
 def install(*, background=False):
+    logger = service_logger("bandit-install")
     with _lock(wait=background) as acquired:
         current = _load()
         if not acquired or (_running(current) and current.get("pid") != os.getpid()):
@@ -237,14 +255,21 @@ def install(*, background=False):
         def publish(event):
             nonlocal last_update, last_key
             state.update(event)
+            state["message"] = redact(state["message"])
+            if state["error"]:
+                state["error"] = redact(state["error"])
             now = time.monotonic()
             key = (state["state"], state["asset"], state["message"])
             if last_key != key or now - last_update >= UPDATE_INTERVAL:
                 _save(state)
-                if state["percent"] is not None and state["state"] == "downloading":
-                    print(f"{state['message']} {state['percent']:.1f}%", flush=True)
-                elif last_key != key:
-                    print(state["message"], flush=True)
+                if last_key != key:
+                    level = logging.ERROR if state["state"] == "failed" else logging.INFO
+                    logger.log(level, "%s", state["message"])
+                if not background:
+                    if state["percent"] is not None and state["state"] == "downloading":
+                        print(f"{state['message']} {state['percent']:.1f}%", flush=True)
+                    elif last_key != key:
+                        print(state["message"], flush=True)
                 last_update, last_key = now, key
 
         publish(state)
@@ -270,9 +295,7 @@ def install(*, background=False):
             details = str(error) or type(error).__name__
             for path, display in ((MODELS, "<models>"), (ROOT, "<VietDub>")):
                 details = details.replace(str(path), display)
-            for name in ("DATABASE_URL", "MYSQL_PASSWORD", "ADMIN_PASSWORD", "HF_TOKEN"):
-                if secret := os.getenv(name):
-                    details = details.replace(secret, "[ẩn]")
+            details = redact(details)
             publish({
                 "state": "failed", "message": details, "error": details,
                 "speed_bytes_per_second": None, "eta_seconds": None,
@@ -282,10 +305,14 @@ def install(*, background=False):
 
 
 def main():
+    background = "--background" in sys.argv[1:]
     try:
-        install(background="--background" in sys.argv[1:])
+        install(background=background)
     except (BanditInstallError, OSError) as error:
-        print(f"BandIt: {error}", file=sys.stderr)
+        if background:
+            service_logger("bandit-install").error("Trình cài BandIt gặp lỗi: %s", redact(error))
+        else:
+            print(f"BandIt: {redact(error)}", file=sys.stderr)
         return 1
     return 0
 

@@ -17,7 +17,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Form, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
@@ -28,9 +28,9 @@ from pymysql import MySQLError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
-from . import bandit_install, model_settings, speakers, uploads
+from . import bandit_install, model_settings, runtime_logs, speakers, uploads
 from .auth import AccountExists, Auth, InvalidAccount, SESSION_COOKIE, SESSION_MAX_AGE
-from .runtime_logs import configure_log, recent_system_logs
+from .runtime_logs import configure_log
 from .startup import StartupStatus, component, database_check_failed
 from .store import Store
 from .system import (
@@ -104,6 +104,7 @@ class StartOptions(RenderOptions):
 
 class TimelineEdit(StrictModel):
     segments: list[dict] = Field(max_length=100_000)
+    voice: str | None = Field(None, min_length=1, max_length=120)
 
 
 class VoicePreview(StrictModel):
@@ -116,8 +117,20 @@ class VoicePreview(StrictModel):
 class SegmentVoicePreview(StrictModel):
     segment_id: str | int
     text: str = Field(min_length=1, max_length=500)
+    voice: str | None = Field(None, min_length=1, max_length=120)
+    project_voice: str | None = Field(None, min_length=1, max_length=120)
     rate: float | None = Field(None, ge=0.5, le=2)
     pitch: float | None = Field(None, ge=-12, le=12)
+    volume: float | None = Field(None, ge=0, le=2)
+    emotion: str | None = Field(None, max_length=40)
+
+
+class RegenerateVoice(StrictModel):
+    segment_id: str | int
+
+
+class VoiceInstall(StrictModel):
+    voice: str = Field(min_length=1, max_length=120)
 
 
 class Credentials(StrictModel):
@@ -161,6 +174,7 @@ async def lifespan(_app):
             task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await asyncio.gather(*tasks)
+        STORE.close()
 
 
 app = FastAPI(title="AI Video Translator", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -473,44 +487,113 @@ def bandit_install_request(_user: CurrentUser):
 
 
 @app.get("/api/voices")
-def get_voices(_user: CurrentUser):
+def get_voices(_user: CurrentUser, catalog: bool = False):
+    voices = voice_catalog(include_downloadable=catalog)
+    return {"voices": [voice for voice in voices if voice.get("quality") != "legacy"] if catalog else voices}
+
+
+def voice_catalog(*, include_downloadable=True):
     from .ai import VietnameseTTS
 
-    return {"voices": VietnameseTTS().voices()}
+    return VietnameseTTS().voices(include_downloadable=include_downloadable)
+
+
+def catalog_voice(voice, inventory):
+    record = next((record for record in inventory if record["id"] == voice), None)
+    if record is None:
+        raise HTTPException(422, "Giọng đọc này chưa có trong thư viện cài đặt.")
+    return record
 
 
 @app.post("/api/voices/preview", status_code=202)
 def preview_voice(body: VoicePreview, user: CurrentUser):
-    return enqueue_voice_preview(user, body.text, body.voice, body.rate, body.pitch)
+    record = catalog_voice(body.voice, voice_catalog())
+    return enqueue_voice_preview(user, body.text, body.voice, body.rate, body.pitch,
+                                 details={"download": not record["available"]})
+
+
+@app.post("/api/voices/install", status_code=202)
+def install_voice(body: VoiceInstall, user: CurrentUser):
+    record = catalog_voice(body.voice, voice_catalog())
+    if record["available"]:
+        return {"status": "ready", "voice": body.voice}
+    return enqueue_voice_preview(user, "Chuẩn bị mô hình giọng đọc", body.voice, 1, 0,
+                                 details={"action": "install", "download": True})
+
+
+def voice_segment(timeline, identifier):
+    line = next((line for line in timeline["segments"] if str(line["id"]) == str(identifier)), None)
+    if line is None:
+        raise HTTPException(404, "Không tìm thấy câu thoại trên dòng thời gian.")
+    return line
+
+
+def effective_voice(timeline, line, options, inventory):
+    from .ai import AIError
+    from .pipeline import resolve_segment_voice
+
+    explicit = line.get("voice") or timeline.get("voice", options.get("voice"))
+    try:
+        voice = resolve_segment_voice(timeline, line, options, inventory)
+    except AIError as exc:
+        raise HTTPException(422 if explicit else 409, safe_log(str(exc))) from exc
+    if not voice:
+        raise HTTPException(409, "Chọn một giọng có thể tải, hoặc chạy download_models.bat -TtsOnly.")
+    record = catalog_voice(voice, inventory)
+    emotion = line.get("emotion")
+    if emotion and emotion != "neutral" and emotion not in {option["id"] for option in record.get("emotion_options", [])}:
+        raise HTTPException(422, "Giọng đã chọn chưa hỗ trợ tùy chọn cảm xúc này.")
+    return record
 
 
 @app.post("/api/jobs/{job_id}/voices/preview", status_code=202)
 def preview_segment_voice(job_id: str, body: SegmentVoicePreview, user: CurrentUser):
-    timeline = get_timeline(job_id, user)
-    line = next((line for line in timeline["segments"] if str(line["id"]) == str(body.segment_id)), None)
-    if line is None:
-        raise HTTPException(404, "Không tìm thấy câu thoại trên dòng thời gian.")
+    job = require_job(job_id, user)
+    timeline = owned_timeline(job_id, user)
+    line = dict(voice_segment(timeline, body.segment_id))
+    if "project_voice" in body.model_fields_set:
+        timeline["voice"] = body.project_voice
+    for key in ("voice", "rate", "pitch", "volume", "emotion"):
+        if key in body.model_fields_set:
+            line[key] = getattr(body, key)
+    record = effective_voice(timeline, line, job["options"], voice_catalog())
     identifier = speakers.speaker_id(line)
-    voice = speakers.select_automatic_voices(timeline, get_voices(user)["voices"]).get(identifier)
-    if voice is None:
-        raise HTTPException(409, "Chưa có giọng Neural TTS tiếng Việt. Hãy chạy download_models.bat.")
     profile = next((item for item in timeline.get("speakers", []) if item.get("id") == identifier), {})
-    edits = {key: value for key, value in (("rate", body.rate), ("pitch", body.pitch)) if value is not None}
-    rate, pitch = speakers.speech_controls({**line, **edits}, profile)
-    return enqueue_voice_preview(user, body.text, voice, rate, pitch)
+    rate, pitch = speakers.speech_controls(line, profile)
+    return enqueue_voice_preview(user, body.text, record["id"], rate, pitch, details={
+        "emotion": line.get("emotion"), "volume": line.get("volume"), "download": not record["available"],
+    })
 
 
-def enqueue_voice_preview(user, text, voice, rate, pitch):
+@app.post("/api/jobs/{job_id}/voices/regenerate", status_code=202)
+def regenerate_segment_voice(job_id: str, body: RegenerateVoice, user: CurrentUser):
+    job = require_job(job_id, user)
+    if job["state"] not in {"review", "completed"}:
+        raise HTTPException(409, "Chỉ tạo lại giọng riêng khi bản dịch đang chờ duyệt hoặc đã hoàn tất.")
+    timeline = owned_timeline(job_id, user)
+    line = voice_segment(timeline, body.segment_id)
+    if not line.get("translation", "").strip():
+        raise HTTPException(422, "Câu này chưa có nội dung để tạo giọng.")
+    record = effective_voice(timeline, line, job["options"], voice_catalog())
+    return enqueue_voice_preview(user, "Tạo lại lời thoại đã lưu", record["id"], 1, 0, details={
+        "action": "regenerate", "job_id": job_id, "segment_id": str(line["id"]),
+        "download": not record["available"],
+    })
+
+
+def enqueue_voice_preview(user, text, voice, rate, pitch, *, details):
     require_processing()
     preview_id = uuid4().hex
     directory = WORK / "previews" / preview_id
     directory.mkdir(parents=True, exist_ok=False)
-    (directory / "owner").write_text(str(user["id"]), encoding="ascii")
     try:
+        (directory / "owner").write_text(str(user["id"]), encoding="ascii")
+        (directory / "request.json").write_text(json.dumps(details, ensure_ascii=False), encoding="utf-8")
         STORE.enqueue_preview(preview_id, text, voice, rate, pitch, owner_id=user["id"])
     except Exception as exc:
         LOGGER.warning("Could not dispatch preview: %s", type(exc).__name__)
         (directory / "owner").unlink(missing_ok=True)
+        (directory / "request.json").unlink(missing_ok=True)
         directory.rmdir()
         raise HTTPException(503, "Hàng đợi nghe thử chưa sẵn sàng.") from exc
     return {"id": preview_id, "status": "queued"}
@@ -536,6 +619,14 @@ def preview_status(preview_id: str, user: CurrentUser):
         return {"status": "failed", "error": safe_log(error.get("error"))}
     if preview["state"] in {"failed", "expired"}:
         return {"status": "failed", "error": safe_log(preview.get("error")) or "Bản nghe thử không còn sẵn sàng."}
+    if preview["state"] == "ready" and (directory / "installed").is_file():
+        return {"status": "ready", "voice": preview["voice"]}
+    if preview["state"] == "running" and (directory / "progress.json").is_file():
+        try:
+            progress = json.loads((directory / "progress.json").read_text(encoding="utf-8"))
+            return {"status": "working", "message": safe_log(progress.get("message"))}
+        except (OSError, ValueError):
+            pass
     return {"status": "queued"}
 
 
@@ -756,6 +847,10 @@ def load_timeline(job_id):
 @app.get("/api/jobs/{job_id}/timeline")
 def get_timeline(job_id: str, user: CurrentUser):
     require_job(job_id, user)
+    return owned_timeline(job_id, user)
+
+
+def owned_timeline(job_id, user):
     return STORE.load_timeline(job_id, owner_id=user["id"]) or load_timeline(job_id)[1]
 
 
@@ -774,11 +869,11 @@ def validate_timeline(segments, duration):
         for key in ("text", "translation"):
             if not isinstance(segment.get(key), str) or len(segment[key]) > 16_000:
                 raise HTTPException(422, "Nội dung câu thoại phải là chuỗi văn bản hợp lệ.")
-        for key in ("speaker", "voice", "gender"):
+        for key in ("speaker", "voice", "gender", "emotion"):
             value = segment.get(key)
             if value is not None and (not isinstance(value, str) or len(value) > 120):
                 raise HTTPException(422, f"Giá trị {key} không hợp lệ.")
-        for key, low, high in (("rate", 0.5, 2), ("pitch", -12, 12)):
+        for key, low, high in (("rate", 0.5, 2), ("pitch", -12, 12), ("volume", 0, 2)):
             value = segment.get(key)
             if value is not None and (type(value) not in (float, int) or not low <= value <= high):
                 raise HTTPException(422, f"Giá trị {key} nằm ngoài khoảng hỗ trợ.")
@@ -787,6 +882,11 @@ def validate_timeline(segments, duration):
 @app.put("/api/jobs/{job_id}/timeline")
 def update_timeline(job_id: str, body: TimelineEdit, user: CurrentUser):
     uploads.validate_id(job_id, "Không tìm thấy tác vụ.")
+    inventory = voice_catalog()
+    known_voices = {record["id"] for record in inventory}
+    known_emotions = {"neutral", *(option["id"] for record in inventory for option in record.get("emotion_options", []))}
+    if body.voice is not None and body.voice not in known_voices:
+        raise HTTPException(422, "Giọng mặc định chưa có trong thư viện cài đặt.")
     with STORE.lock_job(job_id, user["id"]) as (conn, row):
         job = locked_job(row)
         if job["state"] not in {"review", "completed"}:
@@ -799,11 +899,18 @@ def update_timeline(job_id: str, body: TimelineEdit, user: CurrentUser):
         existing = {str(segment["id"]): segment for segment in timeline["segments"]}
         for segment in body.segments:
             previous = existing.get(str(segment["id"]), {})
+            if segment.get("voice") and segment["voice"] != previous.get("voice") and segment["voice"] not in known_voices:
+                raise HTTPException(422, "Một câu đang chọn giọng ngoài thư viện cài đặt.")
+            if segment.get("emotion") and segment["emotion"] not in known_emotions:
+                raise HTTPException(422, "Tùy chọn cảm xúc của câu không hợp lệ.")
             segment["speaker"] = previous.get("speaker")
             segment["translation_edited"] = (
                 bool(previous.get("translation_edited")) or previous.get("translation") != segment["translation"]
             )
+        preserve_voice_history(job, path, timeline)
         timeline["segments"] = sorted(body.segments, key=lambda segment: segment["start"])
+        if "voice" in body.model_fields_set:
+            timeline["voice"] = body.voice
         try:
             payload = json.dumps(timeline, ensure_ascii=False, allow_nan=False)
         except ValueError as exc:
@@ -819,6 +926,17 @@ def update_timeline(job_id: str, body: TimelineEdit, user: CurrentUser):
         message = "Đã lưu thay đổi trên timeline."
         STORE.update_locked(conn, job, (job["state"],), state="review", message=message, log=message)
         return timeline
+
+
+def preserve_voice_history(job, path, timeline):
+    from .pipeline import JobFiles, preserve_segment_cache
+
+    try:
+        files = JobFiles(ORIGINALS / job["id"] / job["source_name"], path.parent,
+                         OUTPUT / job["id"], job["options"], job["metadata"])
+        preserve_segment_cache(files, timeline)
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as error:
+        LOGGER.warning("Không thể giữ bộ nhớ giọng đọc của bản dịch trước (%s).", type(error).__name__)
 
 
 @app.api_route("/api/jobs/{job_id}/files/{key}", methods=["GET", "HEAD"])
@@ -952,7 +1070,8 @@ def project_context(job_id, user):
             if exc.status_code != 404:
                 raise
     return {"user": user, "job": job, "timeline": timeline,
-            "health": get_health(user), "bandit": bandit_install.status(can_install=True)}
+            "health": get_health(user), "bandit": bandit_install.status(can_install=True),
+            "voices": voice_catalog() if timeline else []}
 
 
 @app.get("/projects/{job_id}")
@@ -990,6 +1109,50 @@ def project_section(job_id: str, section: ProjectSection, request: Request):
 def settings_page(request: Request):
     user = page_user(request)
     return html(request, "settings.html", user=user, health=get_health(user))
+
+
+LogLevel = Literal["", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL", "SERIOUS", "serious"]
+LogQuery = Annotated[str, Query(max_length=200)]
+
+
+def can_open_log_folder(request):
+    return os.name == "nt" and request.client is not None and request.client.host in {"127.0.0.1", "::1"}
+
+
+@app.get("/api/admin/system-logs")
+def system_logs(request: Request, _admin: Admin, level: LogLevel = "", q: LogQuery = "",
+                limit: Annotated[int, Query(ge=1, le=500)] = 250):
+    records = runtime_logs.read_logs(level=level.upper(), query=q, limit=limit)
+    return {
+        "entries": [{"time": row["timestamp"], "level": row["level"],
+                     "source": row["service"], "message": row["message"]} for row in records],
+        "open_folder_supported": can_open_log_folder(request),
+        "retention_days": runtime_logs.LOG_RETENTION_DAYS,
+    }
+
+
+@app.get("/api/admin/system-logs/export")
+def download_system_logs(_admin: Admin, level: LogLevel = "", q: LogQuery = ""):
+    return Response(runtime_logs.export_logs(level=level.upper(), query=q), media_type="text/plain",
+                    headers={"Content-Disposition": 'attachment; filename="vietdub-system-logs.txt"'})
+
+
+@app.post("/api/admin/system-logs/open-folder")
+def show_log_folder(request: Request, _admin: Admin):
+    if not can_open_log_folder(request):
+        raise HTTPException(409, "Chỉ mở thư mục nhật ký từ phiên VietDub cục bộ trên Windows.")
+    try:
+        runtime_logs.open_log_directory()
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(503, "Windows chưa mở được thư mục nhật ký.") from exc
+    return {"ok": True}
+
+
+@app.post("/api/admin/system-logs/clear-old")
+def clear_old_system_logs(_admin: Admin):
+    deleted = runtime_logs.delete_old_logs()
+    LOGGER.info("Quản trị viên đã dọn %d tệp nhật ký cũ.", deleted)
+    return {"deleted": deleted}
 
 
 @lru_cache(maxsize=1)
@@ -1109,7 +1272,4 @@ def logs_page(request: Request):
     user = page_user(request)
     latest = STORE.list(owner_id=user["id"], limit=15)
     jobs = [owner_job(job["id"], user) for job in latest]
-    system_logs = []
-    if user["role"] == "admin":
-        system_logs = [safe_log(line) for line in recent_system_logs()]
-    return html(request, "logs.html", user=user, jobs=jobs, system_logs=system_logs)
+    return html(request, "logs.html", user=user, jobs=jobs)

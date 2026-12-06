@@ -248,6 +248,11 @@ class Store:
         except DBAPIError as error:
             raise error.orig from error
 
+    def close(self):
+        engine = self.__dict__.pop("engine", None)
+        if engine is not None:
+            engine.dispose()
+
     def initialize(self):
         with self.connect() as db:
             server = db.execute("SELECT DATABASE() AS name, VERSION() AS version").fetchone()
@@ -316,9 +321,9 @@ class Store:
             job["stages"] = self._stage_history(db, job["id"])
         return job
 
-    def get(self, job_id, logs=False, *, owner_id=None):
-        with self.connect() as db:
-            return self._describe(db, self._job(db, job_id, owner_id), logs)
+    def get(self, job_id, logs=False, *, owner_id=None, db=None):
+        with (self.connect() if db is None else nullcontext(db)) as connection:
+            return self._describe(connection, self._job(connection, job_id, owner_id), logs)
 
     @contextmanager
     def lock_job(self, job_id, owner_id=None):

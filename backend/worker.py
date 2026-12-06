@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import json
 import logging
 import multiprocessing
 import os
@@ -13,6 +14,7 @@ import re
 import shutil
 import signal
 import socket
+import sys
 from threading import Event, Thread
 import time
 from uuid import uuid4
@@ -207,15 +209,30 @@ def _execute_preview(item: dict, claim_id: str, stop) -> None:
         if stop.is_set():
             raise StageInterrupted("Đã nhận yêu cầu dừng worker.")
 
+    def progress(message):
+        check()
+        write_json(directory / "progress.json", {"message": _error_text(RuntimeError(message))})
+
     try:
         check()
         marker = directory / "owner"
         if not marker.is_file() or marker.read_text(encoding="ascii").strip() != str(item["owner_id"]):
             raise RuntimeError("Phiên nghe thử đã hết hạn.")
+        details = _preview_details(directory)
+        action = details.get("action", "preview")
         if not output.is_file():
-            VietnameseTTS().synthesize(
-                item["text"], item["voice"], output, rate=item["rate"], pitch=item["pitch"], check=check,
-            )
+            LOGGER.info("Bắt đầu tác vụ giọng đọc %s (%s).", preview_id, action)
+            if action == "regenerate":
+                _regenerate_preview(item, details, output, check, progress)
+            else:
+                tts = VietnameseTTS()
+                tts.ensure_voice(item["voice"], progress=progress, check=check)
+                check()
+                if action == "install":
+                    (directory / "installed").touch()
+                else:
+                    progress("Đang tạo bản nghe thử giọng đọc.")
+                    _synthesize_preview(tts, item, details, output, check)
         check()
         failure.unlink(missing_ok=True)
     except StageInterrupted:
@@ -224,15 +241,66 @@ def _execute_preview(item: dict, claim_id: str, stop) -> None:
         if stop.is_set():
             return
         detail = _error_text(error)
+        LOGGER.error("Tác vụ giọng đọc %s thất bại: %s", preview_id, detail)
         if directory.is_dir():
             write_json(failure, {"error": detail})
         STORE.finish_preview(preview_id, claim_id, "failed", error=detail)
         return
     STORE.finish_preview(preview_id, claim_id, "ready")
+    LOGGER.info("Tác vụ giọng đọc %s đã sẵn sàng.", preview_id)
+
+
+def _preview_details(directory):
+    try:
+        data = json.loads((directory / "request.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+
+
+def _synthesize_preview(tts, item, details, output, check):
+    from .pipeline import write_speech_preview
+
+    volume = details.get("volume")
+    gain = 1.0 if volume is None else float(volume)
+    raw = output.with_name("preview-source.wav")
+    try:
+        tts.synthesize(item["text"], item["voice"], raw, rate=item["rate"], pitch=item["pitch"],
+                       emotion=details.get("emotion"), check=check)
+        check()
+        if gain == 1.0:
+            raw.replace(output)
+            return
+        write_speech_preview(raw, output, gain, check)
+    finally:
+        raw.unlink(missing_ok=True)
+
+
+def _regenerate_preview(item, details, output, check, progress):
+    from .pipeline import JobFiles, remake_segment_voice
+
+    job_id = details.get("job_id")
+    if not isinstance(job_id, str) or not ID_PATTERN.fullmatch(job_id):
+        raise RuntimeError("Không tìm thấy dự án của đoạn giọng đọc.")
+    with STORE.connect() as connection, _named_lock(connection, "job", job_id) as acquired:
+        job = STORE.get(job_id, owner_id=item["owner_id"], db=connection) if acquired else None
+        if not acquired or not job or job["state"] not in {"review", "completed"}:
+            raise RuntimeError("Dự án đang được xử lý. Hãy đợi hoàn tất trước khi tạo lại giọng.")
+        if not SOURCE_PATTERN.fullmatch(job["source_name"]):
+            raise RuntimeError("Đường dẫn video nguồn không hợp lệ.")
+        work = WORK / job_id
+        timeline = STORE.load_timeline(job_id, owner_id=item["owner_id"], db=connection)
+        if timeline is None:
+            timeline = json.loads((work / "timeline.json").read_text(encoding="utf-8"))
+        files = JobFiles(ORIGINALS / job_id / job["source_name"], work, OUTPUT / job_id,
+                         job["options"], job["metadata"])
+        remake_segment_voice(files, timeline, str(details["segment_id"]), output, check, progress=progress)
 
 
 def _child_main(kind: str, item: dict, claim_id: str, stop) -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    from .runtime_logs import configure_log
+
+    configure_log("worker-task")
     done = Event()
     watcher = Thread(target=_watch_parent, args=(done,), name="worker-parent", daemon=True)
     watcher.start()
@@ -243,6 +311,7 @@ def _child_main(kind: str, item: dict, claim_id: str, stop) -> None:
             _execute_stage(item, claim_id, stop)
     finally:
         done.set()
+        STORE.close()
 
 
 def _cleanup_temporary_files() -> None:
@@ -313,6 +382,7 @@ class Worker:
         self.context = multiprocessing.get_context("spawn")
         self.stage_timeout = _integer_env("VIDEO_WORKER_STAGE_TIMEOUT", 43200, 5, 604800)
         self.preview_timeout = _integer_env("VIDEO_WORKER_PREVIEW_TIMEOUT", 180, 5, 3600)
+        self.voice_download_timeout = _integer_env("VIDEO_VOICE_DOWNLOAD_TIMEOUT", 1800, 60, 7200)
         self.stop_timeout = _integer_env("VIDEO_WORKER_STOP_TIMEOUT", 30, 1, 300)
         self.max_attempts = _integer_env("VIDEO_WORKER_MAX_ATTEMPTS", 3, 1, 10)
         self.resources = {"server_slots": 1}
@@ -410,6 +480,12 @@ class Worker:
         stopping_at = None
         reason = None
         limit = self.preview_timeout if kind == "preview" else self.stage_timeout
+        if kind == "preview":
+            try:
+                if _preview_details(WORK / "previews" / item["id"]).get("download"):
+                    limit = max(limit, self.voice_download_timeout)
+            except (OSError, ValueError):
+                pass
         try:
             while process.is_alive():
                 now = time.monotonic()
@@ -500,6 +576,12 @@ class Worker:
 
 def main():
     multiprocessing.freeze_support()
+    if os.name == "nt" and not getattr(sys, "frozen", False):
+        # Windows spawn calls CreateProcess without CREATE_NO_WINDOW. A GUI
+        # interpreter keeps these otherwise-detached stage workers console-free.
+        windowless_python = Path(sys.executable).with_name("pythonw.exe")
+        if windowless_python.is_file():
+            multiprocessing.set_executable(windowless_python)
     from .runtime_logs import configure_log
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -509,7 +591,10 @@ def main():
     for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), worker.request_stop)
-    worker.run()
+    try:
+        worker.run()
+    finally:
+        STORE.close()
 
 
 if __name__ == "__main__":

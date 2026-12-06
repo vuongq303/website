@@ -27,6 +27,7 @@ class Cue:
     voice: str
     rate: float
     pitch: float
+    emotion: str | None = None
 
 
 def groups(cues: Iterable[Cue]) -> Iterable[list[Cue]]:
@@ -37,7 +38,8 @@ def groups(cues: Iterable[Cue]) -> Iterable[list[Cue]]:
             first, previous = batch[0], batch[-1]
             compatible = (
                 cue.speaker != "speaker-unknown" and cue.speaker == previous.speaker
-                and (cue.voice, cue.rate, cue.pitch) == (previous.voice, previous.rate, previous.pitch)
+                and (cue.voice, cue.rate, cue.pitch, cue.emotion)
+                == (previous.voice, previous.rate, previous.pitch, previous.emotion)
                 and cue.index == previous.index + 1 and 0 <= cue.start - previous.end <= MAX_GAP
                 and len(batch) < MAX_LINES and cue.end - first.start <= MAX_SPAN
                 and characters + len(cue.text) + 2 <= MAX_CHARACTERS

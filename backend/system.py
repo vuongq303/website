@@ -10,6 +10,7 @@ import shutil
 import site
 import subprocess
 import sys
+import time
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -81,14 +82,55 @@ def ensure_storage() -> None:
 
 
 def stop_subprocess(process: subprocess.Popen) -> None:
-    """Stop this child and release Windows file handles before cleaning outputs."""
-    if process.poll() is None:
+    """Stop an owned child and its observed descendants before cleaning outputs."""
+    if process.poll() is not None:
+        process.wait(timeout=5)
+        return
+
+    descendants = []
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+    if psutil is not None:
         try:
-            process.kill()
-        except OSError:
-            if process.poll() is None:
-                raise
+            root = psutil.Process(process.pid)
+            if root.ppid() == os.getpid() and process.poll() is None:
+                # psutil retains PID and creation time together and checks
+                # them again before signalling a descendant.
+                descendants = root.children(recursive=True)
+        except psutil.Error:
+            pass
+
+    deadline = time.monotonic() + 5
+    try:
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                if process.poll() is None:
+                    raise
+    finally:
+        # Capture first, then stop the parent so it cannot start a new tool
+        # while the already observed children are being stopped.
+        for child in reversed(descendants):
+            try:
+                child.kill()
+            except psutil.Error:
+                continue
     process.wait(timeout=5)
+
+    while descendants and time.monotonic() < deadline:
+        alive = []
+        for child in descendants:
+            try:
+                if child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+                    alive.append(child)
+            except psutil.Error:
+                continue
+        descendants = alive
+        if descendants:
+            time.sleep(min(0.03, max(0, deadline - time.monotonic())))
 
 
 def nvidia_smi() -> str | None:

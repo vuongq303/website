@@ -22,6 +22,7 @@ import unicodedata
 from pathlib import Path
 from typing import Callable, Iterable
 
+from .runtime_logs import redact
 from .system import CREATE_NO_WINDOW, ROOT, bandit_assets, bandit_status, executable, prepare_cuda_dlls, stop_subprocess
 
 Check = Callable[[], None]
@@ -62,6 +63,8 @@ def _run(
         check()
     messages: queue.Queue[str | None] = queue.Queue(maxsize=256)
     diagnostics: list[str] = []
+    program = Path(command[0]).name
+    _LOGGER.debug("Khởi chạy tiến trình xử lý %s.", program)
     try:
         proc = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -69,7 +72,9 @@ def _run(
             cwd=cwd, creationflags=CREATE_NO_WINDOW,
         )
     except OSError as exc:
-        raise MediaError(f"Không thể khởi động {Path(command[0]).name}: {exc}") from exc
+        detail = redact(exc)
+        _LOGGER.warning("Không thể khởi động %s: %s", program, detail)
+        raise MediaError(f"Không thể khởi động {program}: {detail}") from exc
 
     finished = threading.Event()
 
@@ -110,15 +115,17 @@ def _run(
                 if progress:
                     progress(seconds)
             elif line.startswith("bandit_status="):
-                _LOGGER.info("%s", line.partition("=")[2])
+                message = line.partition("=")[2]
+                _LOGGER.log(logging.WARNING if "chuyển sang CPU" in message else logging.INFO, "%s", message)
             elif not line.startswith(("frame=", "fps=", "stream_", "bitrate=", "total_size=",
                                       "out_time_ms=", "out_time=", "dup_frames=", "drop_frames=",
                                       "speed=", "progress=")) and line:
                 diagnostics.append(line)
                 del diagnostics[:-25]
         if proc.wait() != 0:
-            detail = "\n".join(diagnostics)[-4500:] or f"mã thoát {proc.returncode}"
-            raise MediaError(f"{Path(command[0]).name}: {detail}")
+            detail = redact("\n".join(diagnostics))[-4500:] or f"mã thoát {proc.returncode}"
+            _LOGGER.warning("%s kết thúc với mã %s: %s", program, proc.returncode, detail)
+            raise MediaError(f"{program}: {detail}")
     finally:
         finished.set()
         stop_subprocess(proc)
@@ -147,9 +154,13 @@ def _probe(path: Path) -> dict:
             timeout=60, creationflags=CREATE_NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise MediaError(f"Không thể chạy FFprobe: {exc}") from exc
+        detail = redact(exc)
+        _LOGGER.warning("Không thể chạy FFprobe: %s", detail)
+        raise MediaError(f"Không thể chạy FFprobe: {detail}") from exc
     if result.returncode:
-        raise MediaError(f"FFprobe không thể đọc tệp: {result.stderr.strip()[-2000:]}")
+        detail = redact(result.stderr.strip())[-2000:]
+        _LOGGER.warning("FFprobe không thể đọc tệp (mã %s): %s", result.returncode, detail)
+        raise MediaError(f"FFprobe không thể đọc tệp: {detail}")
     return json.loads(result.stdout)
 
 
@@ -400,6 +411,7 @@ def separate(
     selected = select_audio_track(tracks, stream)
     length = info["duration"]
     if mode == "none":
+        _LOGGER.info("Dùng bản phối gốc cho video dài %.2f giây.", length)
         if prepared_mix is not None:
             _duplicate_audio(Path(prepared_mix), outputs["dialogue"], check)
         else:
@@ -410,6 +422,7 @@ def separate(
 
     named = _named_stems(tracks, selected, stem_streams)
     if mode != "bandit" and len(named) == len(STEMS):
+        _LOGGER.info("Tách các đường thoại, nhạc và hiệu ứng đã có cho video dài %.2f giây.", length)
         for position, (stem, output) in enumerate(outputs.items()):
             def report(value: float, offset: int = position) -> None:
                 if progress:
@@ -423,6 +436,7 @@ def separate(
             "Hãy chọn thủ công ba đường hoặc dùng BandIt."
         )
     source, model = _bandit_assets()
+    _LOGGER.info("Bắt đầu tách thoại, nhạc và hiệu ứng bằng BandIt cho video dài %.2f giây.", length)
     cache = _separation_cache(job_dir, Path(video), selected["index"], source, model)
     mixed = Path(prepared_mix).resolve() if prepared_mix is not None else cache / "source_audio.wav"
     if not mixed.is_file():
@@ -437,6 +451,7 @@ def separate(
         for path in outputs.values():
             _working(path).unlink(missing_ok=True)
     shutil.rmtree(cache, ignore_errors=True)
+    _LOGGER.info("BandIt đã xuất đủ ba đường âm thanh.")
     return outputs
 
 
@@ -780,6 +795,9 @@ def build_dialogue(clips, dst, total_duration, check=None, progress=None) -> Non
             prepared = []
             for number, clip in enumerate(clips):
                 start = max(0, round(float(clip["start"]) * RATE))
+                volume = float(clip.get("volume", 1.0))
+                if not 0 <= volume <= 2:
+                    raise MediaError("Âm lượng đoạn thoại phải từ 0 đến 200%.")
                 if clip.get("prepared"):
                     rendered = Path(clip["path"])
                 else:
@@ -795,7 +813,7 @@ def build_dialogue(clips, dst, total_duration, check=None, progress=None) -> Non
                     raise MediaError("Đoạn thoại vượt cuối video. Dời hoặc rút gọn câu để giữ trọn lời.")
                 # An exact time on the timeline can round up by one sample.
                 start = max(0, min(start, count - info.frames))
-                prepared.append((start, start + info.frames, rendered))
+                prepared.append((start, start + info.frames, rendered, volume))
             prepared.sort(key=lambda clip: clip[0])
 
             with sf.SoundFile(
@@ -812,7 +830,7 @@ def build_dialogue(clips, dst, total_duration, check=None, progress=None) -> Non
                     while index < len(prepared) and prepared[index][0] < stop:
                         active.append(prepared[index])
                         index += 1
-                    for start, end, rendered in active:
+                    for start, end, rendered, volume in active:
                         first = max(start, offset)
                         last = min(end, stop)
                         if last <= first:
@@ -821,7 +839,7 @@ def build_dialogue(clips, dst, total_duration, check=None, progress=None) -> Non
                             clip_file.seek(first - start)
                             combined[first - offset:last - offset] += clip_file.read(
                                 last - first, dtype="float32", always_2d=True,
-                            )
+                            ) * volume
                     writer.write(combined)
                     if progress:
                         progress(stop / RATE)
@@ -858,6 +876,7 @@ def mix_audio(stems, dst, levels, total_duration, check=None, progress=None) -> 
             check, progress,
         )
         working.replace(dst)
+        _LOGGER.info("Đã hòa âm %s đường cho %.2f giây video.", len(stems), total_duration)
     finally:
         working.unlink(missing_ok=True)
 
@@ -995,6 +1014,8 @@ def export_video(
                 )
                 result = "encode"
         working.replace(dst)
+        _LOGGER.info("Đã xuất %s với hình ảnh %s và phụ đề %s.",
+                     dst.suffix.lstrip(".").upper(), result, subtitle_mode)
         return result
     finally:
         working.unlink(missing_ok=True)

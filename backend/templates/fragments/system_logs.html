@@ -1,0 +1,43 @@
+{% from 'macros.html' import heading, icon %}
+<section id="system-logs" class="card jobs-card" data-system-logs>
+  {{ heading('server','Nhật ký hệ thống') }}
+  <div class="system-log-alert check-failed" role="alert" data-log-serious hidden>
+    <div><strong data-log-serious-title></strong><p data-log-serious-message></p></div>
+    <button type="button" class="button quiet compact" data-log-dismiss>Ẩn thông báo</button>
+  </div>
+  <form class="system-log-controls" data-log-filter>
+    <label class="field"><span>Tìm kiếm nhật ký</span>
+      <input name="q" type="search" placeholder="Nội dung hoặc nguồn" maxlength="160">
+    </label>
+    <label class="field"><span>Mức nhật ký</span>
+      <div class="select-wrap"><select name="level">
+        <option value="">Tất cả các mức</option>
+        <option value="serious">Lỗi (ERROR và CRITICAL)</option>
+        <option value="DEBUG">DEBUG</option>
+        <option value="INFO">INFO</option>
+        <option value="WARNING">WARNING</option>
+        <option value="ERROR">ERROR</option>
+        <option value="CRITICAL">CRITICAL</option>
+      </select>{{ icon('down',15,'select-chevron') }}</div>
+    </label>
+    <div class="system-log-actions">
+      <button type="submit" class="button quiet compact">{{ icon('refresh',15) }} Làm mới</button>
+      <a class="button quiet compact" href="/api/admin/system-logs/export" data-log-export>{{ icon('download',15) }} Xuất nhật ký</a>
+      <button type="button" class="button quiet compact" data-log-open disabled>{{ icon('folder',15) }} Mở thư mục</button>
+      <button type="button" class="button quiet compact" data-log-clear disabled>Xóa nhật ký cũ</button>
+    </div>
+  </form>
+  <p class="field-note system-log-note" data-log-folder-note hidden>Mở thư mục khi truy cập VietDub cục bộ trên máy Windows.</p>
+  <p class="job-notice system-log-note" data-log-status role="status">Đang tải nhật ký…</p>
+  <p class="success-line system-log-note" data-log-feedback role="status" hidden></p>
+  <p class="error-line system-log-note" data-log-error role="alert" hidden></p>
+  <ul class="system-log-list" aria-label="Bản ghi hệ thống" data-log-entries></ul>
+  <template data-log-template>
+    <li class="system-log-entry">
+      <div class="system-log-meta"><span class="check-badge" data-log-level></span><time></time><span data-log-source></span></div>
+      <p data-log-message></p>
+      <button type="button" class="button quiet compact" data-log-copy>Sao chép</button>
+    </li>
+  </template>
+  <noscript><p class="job-notice">Bật JavaScript để xem và lọc nhật ký hệ thống.</p></noscript>
+</section>
