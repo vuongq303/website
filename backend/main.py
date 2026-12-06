@@ -31,18 +31,21 @@ from starlette.concurrency import run_in_threadpool
 from . import model_settings, uploads
 from .auth import AccountExists, Auth, InvalidAccount, SESSION_COOKIE, SESSION_MAX_AGE
 from .runtime_logs import configure_log, recent_system_logs
+from .startup import StartupStatus, component, database_check_failed
 from .store import Store
 from .system import (
-    ORIGINALS, OUTPUT, ROOT, WORK, check_storage, ensure_storage, health, resource_status,
+    ORIGINALS, OUTPUT, ROOT, WORK, check_storage, health, resource_status,
 )
 
 LOGGER = logging.getLogger(__name__)
 STORE = Store()
 AUTH = Auth(STORE)
+STARTUP = StartupStatus(STORE, AUTH)
 STEM_FILES = {key: f"{key}.wav" for key in ("dialogue", "music", "effects", "translated", "mixed")}
 SUBTITLE_FILES = {key: f"subtitles.{key}" for key in ("srt", "vtt", "ass")}
 SESSION_SECURE = os.getenv("SESSION_SECURE", "false").lower() in {"1", "true", "yes"}
-DEFAULT_ORIGINS = "http://127.0.0.1:8000,http://localhost:8000"
+WEB_PORT = os.getenv("VIDEO_TRANSLATOR_PORT") or "8000"
+DEFAULT_ORIGINS = f"http://127.0.0.1:{WEB_PORT},http://localhost:{WEB_PORT}"
 
 
 def parse_origin(value: str) -> str | None:
@@ -64,7 +67,7 @@ def parse_origin(value: str) -> str | None:
 
 
 PUBLIC_ORIGINS = {
-    origin for value in os.getenv("PUBLIC_ORIGINS", DEFAULT_ORIGINS).split(",")
+    origin for value in (DEFAULT_ORIGINS + "," + os.getenv("PUBLIC_ORIGINS", "")).split(",")
     if (origin := parse_origin(value.strip())) is not None
 }
 
@@ -123,32 +126,31 @@ class UploadStart(StrictModel):
 
 async def expire_uploads():
     while True:
+        if STARTUP.database["status"] != "ready" or STARTUP.storage["status"] != "ready":
+            await asyncio.sleep(5)
+            continue
         try:
             await run_in_threadpool(uploads.cleanup, STORE)
-        except Exception:
-            LOGGER.exception("Upload cleanup failed")
+        except (OSError, MySQLError, SQLAlchemyError) as error:
+            LOGGER.warning("Dọn tệp tải dở chưa thực hiện được (%s).", type(error).__name__)
         await asyncio.sleep(900)
 
 
 @asynccontextmanager
 async def lifespan(_app):
-    ensure_storage()
-    configure_log("web")
+    STARTUP.reset()
     try:
-        await run_in_threadpool(STORE.initialize)
-        await run_in_threadpool(AUTH.bootstrap_admin)
-    except (MySQLError, SQLAlchemyError) as exc:
-        raise RuntimeError(
-            "Không thể mở cơ sở dữ liệu MySQL. Kiểm tra dịch vụ MySQL, cấu hình .env, "
-            "quyền của tài khoản và database/schema.sql."
-        ) from exc
-    cleaner = asyncio.create_task(expire_uploads())
+        configure_log("web")
+    except OSError:
+        LOGGER.warning("Không mở được thư mục nhật ký; tiếp tục ghi ra cửa sổ chạy server.")
+    tasks = [asyncio.create_task(task()) for task in (STARTUP.monitor, expire_uploads)]
     try:
         yield
     finally:
-        cleaner.cancel()
+        for task in tasks:
+            task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
-            await cleaner
+            await asyncio.gather(*tasks)
 
 
 app = FastAPI(title="AI Video Translator", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -194,10 +196,32 @@ async def invalid_request(_request, exc):
 
 def current_account(request: Request):
     token = request.cookies.get(SESSION_COOKIE)
-    return AUTH.authenticate(token) if token else None
+    return AUTH.authenticate(token) if token and STARTUP.database["status"] == "ready" else None
+
+
+def require_database():
+    if STARTUP.database["status"] != "ready":
+        raise HTTPException(503, STARTUP.database)
+
+
+def require_processing():
+    for status in (STARTUP.storage, *STARTUP.media.values()):
+        if status["status"] != "ready":
+            raise HTTPException(503, status["message"])
+
+
+@app.exception_handler(MySQLError)
+@app.exception_handler(SQLAlchemyError)
+async def database_request_error(request: Request, error):
+    LOGGER.warning("Yêu cầu MySQL thất bại (%s).", type(error).__name__)
+    STARTUP.database = database_check_failed()
+    if request.url.path in {"/", "/system", "/login", "/register"}:
+        return await run_in_threadpool(render_system, request, None)
+    return JSONResponse({"detail": STARTUP.database}, status_code=503)
 
 
 def require_user(request: Request):
+    require_database()
     user = current_account(request)
     if not user:
         raise HTTPException(401, "Phiên đăng nhập đã hết hạn. Hãy đăng nhập lại.")
@@ -221,12 +245,27 @@ def set_session(response: Response, token: str) -> None:
                         secure=SESSION_SECURE, samesite="lax", path="/")
 
 
-@app.get("/api/ready")
+@app.get("/health")
+def live():
+    return {"status": "ok", "service": "vietdub", "mode": STARTUP.readiness()["status"]}
+
+
+@app.get("/ready")
 def ready():
-    return {"status": "ok"}
+    status = STARTUP.readiness()
+    return JSONResponse(status, status_code=200 if status["worker_can_start"] else 503)
+
+
+@app.get("/api/ready")
+def api_ready():
+    status = STARTUP.readiness()
+    if status["worker_can_start"]:
+        return {**status, "status": "ok"}
+    return JSONResponse(status, status_code=503)
 
 
 def register_account(email, password):
+    require_database()
     try:
         AUTH.register(email, password)
     except InvalidAccount as exc:
@@ -248,6 +287,7 @@ def register(body: Credentials, response: Response):
 
 @app.post("/api/auth/login")
 def login(body: Credentials, response: Response):
+    require_database()
     authenticated = AUTH.login(body.email, body.password.get_secret_value())
     if authenticated is None:
         raise HTTPException(401, "Email hoặc mật khẩu không đúng.")
@@ -259,7 +299,7 @@ def login(body: Credentials, response: Response):
 @app.post("/api/auth/logout")
 def logout(request: Request, response: Response):
     token = request.cookies.get(SESSION_COOKIE)
-    if token:
+    if token and STARTUP.database["status"] == "ready":
         AUTH.logout(token)
     response.delete_cookie(SESSION_COOKIE, httponly=True, secure=SESSION_SECURE, path="/", samesite="lax")
     return {"ok": True}
@@ -377,12 +417,23 @@ def worker_snapshots(_interval):
 
 
 def active_workers():
+    if STARTUP.database["status"] != "ready":
+        return []
     return worker_snapshots(int(time.monotonic()) // 5)
+
+
+@lru_cache(maxsize=1)
+def optional_health(_interval):
+    try:
+        return health()
+    except (ImportError, OSError, TypeError, ValueError, RuntimeError) as error:
+        LOGGER.warning("Không đọc được một số trạng thái thiết bị (%s).", type(error).__name__)
+        return {"status": "limited", "ollama": {}, "gpu": {}, "disk": {}}
 
 
 @app.get("/api/health")
 def get_health(_user: CurrentUser):
-    status = health()
+    status = dict(optional_health(int(time.monotonic()) // 5))
     # Public troubleshooting is limited to feature availability and server capacity.
     status.pop("packages", None)
     if "ollama" in status:
@@ -390,6 +441,7 @@ def get_health(_user: CurrentUser):
                             if key in {"available", "installed", "model"}}
     workers = active_workers()
     status["workers_online"] = sum(worker.get("status") == "online" for worker in workers)
+    status.update({key: check["status"] == "ready" for key, check in STARTUP.media.items()})
     return status
 
 
@@ -402,6 +454,7 @@ def get_voices(_user: CurrentUser):
 
 @app.post("/api/voices/preview", status_code=202)
 def preview_voice(body: VoicePreview, user: CurrentUser):
+    require_processing()
     preview_id = uuid4().hex
     directory = WORK / "previews" / preview_id
     directory.mkdir(parents=True, exist_ok=False)
@@ -450,6 +503,7 @@ def preview_audio(preview_id: str, user: CurrentUser):
 
 @app.post("/api/uploads", status_code=201)
 def upload_start(body: UploadStart, user: CurrentUser):
+    require_processing()
     return uploads.begin(STORE, user["id"], body.filename, body.size)
 
 
@@ -502,13 +556,16 @@ def events(request, event, load):
         last_ping = last_auth = time.monotonic()
         while not await request.is_disconnected():
             now = time.monotonic()
-            if now - last_auth >= 10:
-                if not await run_in_threadpool(AUTH.authenticate, token):
-                    yield json_event("session-expired", {})
-                    return
-                last_auth = now
             try:
+                if now - last_auth >= 10:
+                    if not await run_in_threadpool(AUTH.authenticate, token):
+                        yield json_event("session-expired", {})
+                        return
+                    last_auth = now
                 value = await run_in_threadpool(load)
+            except (MySQLError, SQLAlchemyError):
+                STARTUP.database = database_check_failed()
+                return
             except HTTPException as exc:
                 if exc.status_code == 404:
                     return
@@ -549,6 +606,7 @@ def validate_tracks(job, options):
 def validate_processing(job):
     # Model libraries and accelerators belong to workers. The API shares only
     # storage and the queue, so it checks the source and disk budget here.
+    require_processing()
     source = ORIGINALS / job["id"] / job["source_name"]
     try:
         check_storage(source, job["metadata"]["duration"])
@@ -762,6 +820,7 @@ def html(request, template, *, user=None, status_code=200, **context):
 
 
 def page_user(request, *, admin=False):
+    require_database()
     user = current_account(request)
     if not user:
         if request.headers.get("hx-request") == "true":
@@ -772,18 +831,29 @@ def page_user(request, *, admin=False):
     return user
 
 
+def limited_web():
+    return not STARTUP.readiness()["worker_can_start"] or not any(
+        worker.get("status") == "online" for worker in active_workers()
+    )
+
+
 @app.get("/login")
 @app.get("/register")
 def auth_page(request: Request):
+    if STARTUP.database["status"] != "ready":
+        return render_system(request, None)
     if current_account(request):
         return RedirectResponse("/", status_code=303)
-    return html(request, "auth.html", register=request.url.path == "/register", error=None, email="")
+    return html(request, "auth.html", register=request.url.path == "/register", error=None, email="",
+                limited=limited_web())
 
 
 @app.post("/login")
 @app.post("/register")
 def auth_form(request: Request, email: Annotated[str, Form(max_length=254)],
               password: Annotated[str, Form(max_length=256)]):
+    if STARTUP.database["status"] != "ready":
+        return render_system(request, None, status_code=503)
     registering = request.url.path == "/register"
     try:
         authenticated = register_account(email, password) if registering else AUTH.login(email, password)
@@ -808,8 +878,12 @@ def logout_form(request: Request):
 
 @app.get("/")
 def dashboard_page(request: Request):
-    user = page_user(request)
-    return html(request, "dashboard.html", user=user, **owner_jobs(user))
+    if STARTUP.database["status"] != "ready":
+        return render_system(request, None)
+    user = current_account(request)
+    if user is None:
+        return html(request, "auth.html", register=False, error=None, email="", limited=limited_web())
+    return html(request, "dashboard.html", user=user, limited=limited_web(), **owner_jobs(user))
 
 
 @app.get("/upload")
@@ -870,11 +944,88 @@ def project_section(job_id: str, section: ProjectSection, request: Request):
     return html(request, "project.html", section=section, **project_context(job_id, page_user(request)))
 
 
-@app.get("/system")
 @app.get("/settings")
-def system_page(request: Request):
+def settings_page(request: Request):
     user = page_user(request)
-    return html(request, f"{request.url.path[1:]}.html", user=user, health=get_health(user))
+    return html(request, "settings.html", user=user, health=get_health(user))
+
+
+@lru_cache(maxsize=1)
+def optional_resources(_interval):
+    try:
+        return resource_status()
+    except (ImportError, OSError, TypeError, ValueError, RuntimeError) as error:
+        LOGGER.warning("Không đọc được trạng thái tài nguyên (%s).", type(error).__name__)
+        return {}
+
+
+def render_system(request, user, *, status_code=200):
+    try:
+        status = get_health(user)
+    except (MySQLError, SQLAlchemyError):
+        STARTUP.database = database_check_failed()
+        status = {}
+        user = None
+    resources = optional_resources(int(time.monotonic()) // 5)
+    models = resources.get("models", {})
+    asr_hint = "Chạy download_models.bat để chuẩn bị mô hình."
+    model_hints = {
+        "separation": "Cấu hình checkpoint BandIt, hoặc dùng các đường âm thanh có sẵn trong video.",
+        "asr": asr_hint,
+        "translation": "Khởi động Ollama rồi chạy download_models.bat để tải mô hình dịch.",
+        "tts": "Cài eSpeak NG hoặc tải giọng Piper bằng download_models.bat.",
+        "diarization": "Tải Community-1 nếu cần phân biệt người nói.",
+    }
+    components = {
+        "web": component("ready", "FastAPI đang trả lời yêu cầu."),
+        "database": STARTUP.database,
+        "worker": (
+            component("ready", f"{status['workers_online']} worker có heartbeat.")
+            if status.get("workers_online")
+            else component("warning", "Chưa nhận được heartbeat từ worker.",
+                           "Kiểm tra MySQL và công cụ video, sau đó xem logs/worker.log.")
+        ),
+        **STARTUP.media,
+        "ollama": (
+            component("ready", "Ollama cục bộ đang phản hồi.")
+            if status.get("ollama", {}).get("available")
+            else component("warning", "Ollama cục bộ chưa phản hồi.",
+                           "Khởi động Ollama và kiểm tra OLLAMA_URL trong .env.")
+        ),
+    }
+    for key, hint in model_hints.items():
+        installed = models.get(key, {}).get("installed")
+        components[key] = (
+            component("ready", "Đã phát hiện mô hình hoặc bộ tạo giọng.")
+            if installed else component("warning", "Chưa xác nhận mô hình sẵn sàng.", hint)
+        )
+    gpu = resources.get("gpu", status.get("gpu", {}))
+    gpu_memory = [device.get("memory_total_bytes") for device in gpu.get("devices", [])
+                  if isinstance(device, dict) and device.get("memory_total_bytes")]
+    gpu_message = "Đã phát hiện GPU NVIDIA tương thích CUDA."
+    if gpu_memory:
+        gpu_message += f" VRAM {max(gpu_memory) / 1024**3:.1f} GiB."
+    components["gpu"] = (
+        component("ready", gpu_message) if gpu.get("available") else
+        component("warning", "Chưa xác nhận CUDA tương thích. Các công đoạn hỗ trợ CPU vẫn có thể chạy.",
+                  "Chạy check_system.bat để xem driver, CUDA và PyTorch.")
+    )
+    storage = dict(STARTUP.storage)
+    if storage["status"] == "ready" and (free_bytes := status.get("disk", {}).get("free_bytes")) is not None:
+        storage["message"] += f" Dung lượng trống {free_bytes / 1024**3:.1f} GiB."
+    components["storage"] = storage
+    if STARTUP.admin:
+        components["admin_configuration"] = STARTUP.admin
+    limited = any(components[key]["status"] != "ready" for key in (
+        "database", "worker", "ffmpeg", "ffprobe", "storage", "asr", "translation", "tts",
+    ))
+    return html(request, "system.html", user=user, status_code=status_code, components=components,
+                database=STARTUP.database, health=status, resources=resources, limited=limited)
+
+
+@app.get("/system")
+def system_page(request: Request):
+    return render_system(request, current_account(request))
 
 
 @app.get("/admin")

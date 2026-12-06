@@ -315,7 +315,7 @@ class Worker:
         self.preview_timeout = _integer_env("VIDEO_WORKER_PREVIEW_TIMEOUT", 180, 5, 3600)
         self.stop_timeout = _integer_env("VIDEO_WORKER_STOP_TIMEOUT", 30, 1, 300)
         self.max_attempts = _integer_env("VIDEO_WORKER_MAX_ATTEMPTS", 3, 1, 10)
-        self.resources = None
+        self.resources = {"server_slots": 1}
         self.next_metrics = 0.0
         self.preferred_job = None
         self.last_kind = None
@@ -336,8 +336,10 @@ class Worker:
                 resources = resource_status()
                 resources["server_slots"] = _stage_slots(resources)
                 self.resources = resources
-            except OSError:
-                LOGGER.warning("Worker resources unavailable.")
+            except Exception as error:
+                detail = _error_text(error)
+                self.resources = {**self.resources, "metrics_error": detail}
+                LOGGER.warning("Chưa thể cập nhật số liệu tài nguyên worker: %s", detail)
         STORE.heartbeat_worker(
             self.id, hostname=self.hostname, pid=os.getpid(), state=state,
             active_job_id=item["id"] if kind == "stage" else None,
@@ -450,8 +452,12 @@ class Worker:
             self.settle_exit(kind, item, claim_id, reason or "crash")
 
     def run(self):
+        from .database_status import check_database
+
         ensure_storage()
-        STORE.initialize()
+        database = check_database(STORE, initialize=False)
+        if database["status"] != "ready":
+            raise RuntimeError(f"{database['message']} {database.get('hint', '')}".strip())
         self.heartbeat("idle")
         maintainer = Thread(target=_maintenance, args=(self.stop,), name="worker-maintenance", daemon=True)
         maintainer.start()
@@ -460,7 +466,7 @@ class Worker:
         try:
             while not self.shutdown_requested():
                 try:
-                    with _resource_slot(_stage_slots(self.resources or {})) as connection:
+                    with _resource_slot(self.resources["server_slots"]) as connection:
                         assignment = self.claim() if connection is not None else None
                         if assignment is not None:
                             kind, item, claim_id = assignment

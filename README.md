@@ -8,34 +8,45 @@ Cần Windows 10/11 x64, MySQL Community Server từ **8.0.16** và kết nối 
 
 ### Tạo cơ sở dữ liệu
 
-Mở [database/schema.sql](database/schema.sql) trong MySQL Workbench, Navicat hoặc phpMyAdmin bằng tài khoản quản trị MySQL và chạy toàn bộ tệp. Tệp tạo database `vietdub`, các bảng và ràng buộc, cùng bảng theo dõi migration. Có thể thực hiện việc tạo database và chạy schema bằng lệnh `mysql` trong CMD.
+Khởi động dịch vụ MySQL trên Windows. Với một bản cài mới, mở [database/schema.sql](database/schema.sql) trong MySQL Workbench, Navicat hoặc phpMyAdmin bằng tài khoản quản trị và chạy toàn bộ tệp. Tệp tạo database `ai_video_translator`, các bảng, khóa, chỉ mục và bảng theo dõi migration. Có thể chạy cùng tệp bằng lệnh sau trong CMD.
 
 ```cmd
 mysql -u root -p < database\schema.sql
 ```
 
-Sau đó chạy SQL sau bằng tài khoản quản trị. Thay chuỗi `doi-mat-khau-nay` bằng mật khẩu mạnh chỉ dùng cho tài khoản ứng dụng.
+Nếu cần tạo tài khoản ứng dụng, chạy SQL sau bằng tài khoản quản trị. Chọn tên người dùng và thay mật khẩu mẫu trước khi chạy.
 
 ```sql
-CREATE USER 'vietdub'@'127.0.0.1' IDENTIFIED BY 'doi-mat-khau-nay';
+CREATE USER IF NOT EXISTS 'video_app'@'127.0.0.1' IDENTIFIED BY 'doi-mat-khau-nay';
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES
-    ON vietdub.* TO 'vietdub'@'127.0.0.1';
+    ON ai_video_translator.* TO 'video_app'@'127.0.0.1';
 ```
 
-Nếu đã có tài khoản `vietdub`, giữ thông tin đăng nhập hiện tại và kiểm tra các quyền trên. Nếu dùng tên database khác, đổi cả `CREATE DATABASE` và `USE` trong bản sao schema, câu `GRANT` và `DATABASE_URL`.
+Với bản cài đang sử dụng database `vietdub` hoặc tên khác, giữ cấu hình kết nối hiện có để tiếp tục dùng các dự án cũ. Nếu đang tạo một database với tên tùy chỉnh, dùng cùng tên trong `CREATE DATABASE`, `USE`, `GRANT` và `MYSQL_DATABASE`.
 
 ### Cấu hình và khởi động
 
-1. Sao chép `.env.example` thành `.env`. Điền `DATABASE_URL` với tài khoản MySQL vừa tạo. Nếu mật khẩu có ký tự đặc biệt, mã hóa phần mật khẩu theo cú pháp URL. Điền `ADMIN_EMAIL` và `ADMIN_PASSWORD` nếu cần khởi tạo tài khoản quản trị. Giữ `.env` ở máy chủ và hạn chế quyền đọc tệp.
-2. Mở CMD hoặc PowerShell trong thư mục dự án và chạy `install.bat`. Trình cài tạo `.venv`, chọn PyTorch CPU hoặc CUDA, cài thư viện đã cố định phiên bản và kiểm tra MySQL, FFmpeg, FFprobe. Nếu có WinGet, script cài công cụ còn thiếu. Có thể dùng các bộ cài chính thức rồi thêm chương trình vào `PATH`. [WinGet](https://learn.microsoft.com/windows/package-manager/winget/) · [FFmpeg](https://ffmpeg.org/download.html#build-windows) · [Ollama](https://ollama.com/download/windows) · [eSpeak NG](https://github.com/espeak-ng/espeak-ng/releases) · [Git](https://git-scm.com/install/windows)
-3. Chuẩn bị mô hình bằng `download_models.bat`. Với video đã có các đường thoại, nhạc và hiệu ứng riêng, dùng `download_models.bat -SkipBandit`. Với âm thanh đã trộn, chuẩn bị checkpoint BandIt theo hướng dẫn. [Mô hình, giấy phép và kiểm tra toàn vẹn](docs/models.md)
-4. Chạy `start.bat`. Script kiểm tra MySQL, nạp migration, khởi động worker, đợi API phản hồi và mở `http://localhost:8000`. Website mặc định chỉ nhận kết nối trên `127.0.0.1`.
+Sao chép `.env.example` thành `.env` nếu chưa có. Điền thông tin của tài khoản MySQL. Với trường mật khẩu riêng, nhập mật khẩu thật và đặt trong dấu nháy nếu chứa dấu cách hoặc `#`. Nếu sử dụng cấu hình cũ `DATABASE_URL`, ứng dụng ưu tiên URL đó. Khi chuyển sang các trường `MYSQL_*`, bỏ dòng `DATABASE_URL` đang hoạt động. Điền `ADMIN_EMAIL` và `ADMIN_PASSWORD` nếu muốn tạo tài khoản quản trị.
+
+```dotenv
+MYSQL_HOST=127.0.0.1
+MYSQL_PORT=3306
+MYSQL_DATABASE=ai_video_translator
+MYSQL_USER=video_app
+MYSQL_PASSWORD="doi-mat-khau-nay"
+```
+
+Chạy `install.bat` để tạo `.venv`, cài bộ thư viện đã cố định phiên bản và kiểm tra các công cụ. Có thể cài FFmpeg, FFprobe, Ollama và eSpeak NG bằng bộ cài chính thức rồi thêm vào `PATH`. [WinGet](https://learn.microsoft.com/windows/package-manager/winget/) · [FFmpeg](https://ffmpeg.org/download.html#build-windows) · [Ollama](https://ollama.com/download/windows) · [eSpeak NG](https://github.com/espeak-ng/espeak-ng/releases)
 
 ```powershell
 .\install.bat
-.\download_models.bat -SkipBandit
+.\check_system.bat
 .\start.bat
 ```
+
+`start.bat` mở `http://127.0.0.1:8000` sau khi xác nhận Uvicorn đã phản hồi. Worker bắt đầu khi kết nối MySQL, schema, thư mục lưu trữ, FFmpeg và FFprobe đã qua kiểm tra. Khi các điều kiện này chưa đủ, trang `/system` vẫn hiển thị nguyên nhân và cách xử lý. Chuẩn bị mô hình bằng `download_models.bat` trước khi chạy các công đoạn AI. Với video đã có đường thoại, nhạc và hiệu ứng riêng, dùng `download_models.bat -SkipBandit`. [Mô hình, giấy phép và kiểm tra toàn vẹn](docs/models.md)
+
+Ứng dụng kiểm tra lại nếu dịch vụ MySQL khởi động muộn. Sau khi sửa giá trị trong `.env`, dùng `stop.bat` rồi `start.bat` để nạp cấu hình mới.
 
 `stop.bat` yêu cầu web và worker lưu trạng thái rồi kết thúc. Script nhận diện đúng phiên đã khởi động bằng `start.bat`. `update.bat` cập nhật môi trường cho mã nguồn đang có và khởi động lại nếu trước đó ứng dụng đang chạy. `backup.bat` dừng tạm phiên đang chạy, tạo `database.sql` và `media.tar.gz` trong `backups/`, rồi khởi động lại. Để sao lưu, cần `mysqldump` trong `PATH` hoặc `MYSQLDUMP_PATH` trong `.env`.
 
@@ -64,12 +75,14 @@ Có thể tạm dừng, tiếp tục, hủy và thử lại từ trang dự án.
 
 ## Duy trì dữ liệu và chẩn đoán
 
-- **Cập nhật schema**. Sao lưu MySQL và `VIDEO_TRANSLATOR_DATA` trước khi cập nhật. Áp dụng migration trong [database/migrations](database/migrations) theo thứ tự qua quá trình khởi động bình thường. Script ghi nhận phiên bản đã áp dụng và giữ dữ liệu hiện có.
-- **MySQL báo lỗi**. Kiểm tra dịch vụ MySQL đang chạy, cổng và `DATABASE_URL`. Cài đặt yêu cầu truy cập được database. Sửa `.env` rồi chạy lại `install.bat` để xác minh kết nối.
+- **Cập nhật schema**. Sao lưu MySQL và `VIDEO_TRANSLATOR_DATA` trước khi cập nhật. Ứng dụng áp dụng các migration đã biết trong [database/migrations](database/migrations) và giữ dữ liệu hiện có. Migration `0004` bổ sung các cột thời gian thực thi còn thiếu ở bảng `jobs`. Nếu `/system` báo schema sai, xem cột hoặc ràng buộc được chỉ ra và đối chiếu với schema trước khi sửa.
+- **MySQL báo lỗi**. `check_system.bat` dùng `SELECT 1` và kiểm tra schema để phân biệt lỗi cổng dịch vụ, kết nối, tài khoản, database, bảng, quyền và cấu trúc. Cập nhật `.env` rồi chạy `stop.bat` và `start.bat` để tiến trình đọc cấu hình mới.
 - **FFmpeg báo thiếu bộ mã hóa hoặc phụ đề**. Kiểm tra đang dùng bản có `libx264`, `subtitles` với libass và `alimiter`. Bản cài kiểm tra các tính năng này.
-- **Ollama hoặc mô hình chưa sẵn sàng**. Kiểm tra mục cấu hình mô hình trên giao diện và đọc `data/logs/ollama.stdout.log`. Giữ `OLLAMA_URL` ở máy cục bộ. Chạy lại trình tải để xác minh các tệp có sẵn.
+- **Ollama hoặc mô hình chưa sẵn sàng**. Xem `/system`, giữ `OLLAMA_URL` ở máy cục bộ và chạy lại trình tải mô hình nếu cần. Các mô hình được nạp khi công đoạn tương ứng bắt đầu xử lý.
 - **Thiếu dung lượng**. Đổi `VIDEO_TRANSLATOR_DATA` sang ổ còn trống trước khi tạo tác vụ mới. Tác vụ nhiều giờ có thể cần nhiều GB cho các đường WAV và tệp tạm. Sao lưu thư mục hiện có trước khi đổi đường dẫn.
-- **Web hoặc worker không chạy**. Mở `data/logs/web.stdout.log` và `data/logs/worker.stdout.log`, hoặc thư mục do `VIDEO_TRANSLATOR_LOGS` chỉ định. Kiểm tra một ứng dụng khác có đang giữ cổng 8000. Sau khi đăng nhập, trang tài nguyên và nhật ký hiển thị các quan sát thực tế của máy chủ.
+- **Web hoặc worker không chạy**. Mở `logs/startup.log`, `logs/server.log` và `logs/worker.log`. Nếu đã đặt `VIDEO_TRANSLATOR_LOGS`, đọc các tệp này trong thư mục đã cấu hình. `check_system.bat` cũng kiểm tra cổng 8000, GPU, CUDA, RAM, ổ đĩa và quyền thư mục.
+
+`GET /health` trả HTTP 200 khi web server phản hồi. `GET /ready` trả HTTP 200 khi các điều kiện cơ bản để chạy worker đã sẵn sàng, hoặc 503 cùng chi tiết cần khắc phục. Xem heartbeat của worker và trạng thái mô hình tại `/system`.
 
 Để kiểm tra một bản triển khai mới, bắt đầu với clip 10–30 giây có lời nói rõ. Thử tải lại sau gián đoạn, theo dõi các mốc nhận dạng và dịch, chỉnh một câu, nghe bản dịch rồi xuất MP4. Mở kết quả để đối chiếu độ dài, âm thanh và phụ đề. Lặp lại với BandIt hoặc diarization sau khi mô hình tương ứng đã sẵn sàng, rồi mới thử video dài.
 

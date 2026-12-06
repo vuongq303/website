@@ -33,13 +33,16 @@ def executable(name: str, default: str) -> str:
     """Resolve a configured executable, with relative paths based at the project root."""
     value = os.path.expandvars(os.getenv(name) or default).strip()
     if Path(value).parent != Path(".") or value.startswith((".", "~")):
-        return str(resolve_local_path(value))
+        try:
+            return str(resolve_local_path(value))
+        except (OSError, RuntimeError, ValueError):
+            return value
     return shutil.which(value) or value
 
 
 DATA = _env_path("VIDEO_TRANSLATOR_DATA", ROOT / "data")
 MODELS = _env_path("VIDEO_TRANSLATOR_MODELS", ROOT / "models")
-LOGS = _env_path("VIDEO_TRANSLATOR_LOGS", DATA / "logs")
+LOGS = _env_path("VIDEO_TRANSLATOR_LOGS", ROOT / "logs")
 ORIGINALS = DATA / "originals"
 WORK = DATA / "work"
 OUTPUT = DATA / "output"
@@ -95,10 +98,13 @@ def prepare_cuda_dlls() -> tuple[str, ...]:
     """Make Windows CUDA 12/cuDNN 9 DLLs visible to the venv's native extensions."""
     if os.name != "nt":
         return ()
-    candidates = [
-        resolve_local_path(part.strip())
-        for part in os.getenv("CUDA_DLL_DIRS", "").split(os.pathsep) if part.strip()
-    ]
+    candidates = []
+    for part in os.getenv("CUDA_DLL_DIRS", "").split(os.pathsep):
+        if part.strip():
+            try:
+                candidates.append(resolve_local_path(part.strip()))
+            except (OSError, RuntimeError, ValueError):
+                continue
     specification = importlib.util.find_spec("torch")
     if specification and specification.submodule_search_locations:
         candidates.extend(Path(package) / "lib" for package in specification.submodule_search_locations)
@@ -107,7 +113,10 @@ def prepare_cuda_dlls() -> tuple[str, ...]:
         for package in ("cublas", "cudnn", "cuda_runtime"):
             candidates.extend((root / package / "bin", root / package / "lib"))
     if toolkit := os.getenv("CUDA_PATH"):
-        candidates.append(resolve_local_path(toolkit) / "bin")
+        try:
+            candidates.append(resolve_local_path(toolkit) / "bin")
+        except (OSError, RuntimeError, ValueError):
+            pass
 
     added = []
     for directory in dict.fromkeys(candidates):
@@ -125,8 +134,8 @@ def prepare_cuda_dlls() -> tuple[str, ...]:
 
 def cuda_device_count() -> int:
     """Return GPUs usable by the Faster-Whisper runtime in this process."""
-    prepare_cuda_dlls()
     try:
+        prepare_cuda_dlls()
         import ctranslate2
 
         count = ctranslate2.get_cuda_device_count()
@@ -164,7 +173,7 @@ def _number(text: str, factor: int = 1) -> float | int | None:
     return round(value * factor) if factor > 1 else value
 
 
-def _gpu_metrics() -> list[dict]:
+def nvidia_metrics() -> list[dict]:
     command = nvidia_smi()
     if not command:
         return []
@@ -214,7 +223,7 @@ def _cuda_device_count() -> int:
 
 
 def gpu_status(devices: list[dict] | None = None) -> dict:
-    devices = _gpu_metrics() if devices is None else devices
+    devices = nvidia_metrics() if devices is None else devices
     names = [item["name"] for item in devices]
     cuda_devices = _cuda_device_count() if names else 0
     if cuda_devices:
@@ -348,12 +357,15 @@ def bandit_assets() -> tuple[Path, Path]:
 
 
 def _bandit_installed(packages: dict) -> bool:
-    source, checkpoint = bandit_assets()
-    return (
-        (source / "configs/models/bandit-mus64.yaml").is_file()
-        and checkpoint.is_file()
-        and all(packages.get(package) for package in ("torch", "torchaudio", "pytorch-lightning", "soundfile"))
-    )
+    try:
+        source, checkpoint = bandit_assets()
+        return (
+            (source / "configs/models/bandit-mus64.yaml").is_file()
+            and checkpoint.is_file()
+            and all(packages.get(package) for package in ("torch", "torchaudio", "pytorch-lightning", "soundfile"))
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _cache_has_files(repository: str, filenames: tuple[str, ...]) -> bool:
@@ -361,7 +373,7 @@ def _cache_has_files(repository: str, filenames: tuple[str, ...]) -> bool:
         from huggingface_hub import try_to_load_from_cache
 
         return all(isinstance(try_to_load_from_cache(repository, name), str) for name in filenames)
-    except (ImportError, OSError, ValueError):
+    except (ImportError, OSError, RuntimeError, ValueError):
         return False
 
 
@@ -375,14 +387,34 @@ def _model_label(location: str) -> str:
 def model_reference(name: str, default: str, *, selected: str | None = None) -> str:
     """Interpret local file paths the same way for the API, setup, and worker."""
     value = selected or os.getenv(name) or default
-    path = resolve_local_path(value)
-    if name == "WHISPER_MODEL" and Path(value).name == value:
-        provisioned = MODELS / "whisper" / value
-        if (provisioned / "model.bin").is_file():
-            return str(provisioned)
-    if path.exists() or path.is_relative_to(MODELS) or Path(value).is_absolute() or value.startswith((".", "~")):
-        return str(path)
+    try:
+        path = resolve_local_path(value)
+        if name == "WHISPER_MODEL" and Path(value).name == value:
+            provisioned = MODELS / "whisper" / value
+            if (provisioned / "model.bin").is_file():
+                return str(provisioned)
+        if path.exists() or path.is_relative_to(MODELS) or Path(value).is_absolute() or value.startswith((".", "~")):
+            return str(path)
+    except (OSError, RuntimeError, ValueError):
+        pass
     return value
+
+
+def _whisper_repository(name: str) -> str:
+    # Match the aliases in the pinned Faster-Whisper package without importing
+    # its native inference library on startup just to inspect cached files.
+    if name == "large":
+        name = "large-v3"
+    if name in {"turbo", "large-v3-turbo"}:
+        return "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+    if name == "distil-large-v3.5":
+        return "distil-whisper/distil-large-v3.5-ct2"
+    if name in {"distil-large-v2", "distil-large-v3", "distil-medium.en", "distil-small.en"}:
+        return "Systran/faster-distil-whisper-" + name.removeprefix("distil-")
+    if name in {"tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium", "medium.en",
+                "large-v1", "large-v2", "large-v3"}:
+        return f"Systran/faster-whisper-{name}"
+    return name
 
 
 def _selected_models() -> dict:
@@ -403,21 +435,16 @@ def model_status() -> dict:
     asr_name = model_reference("WHISPER_MODEL", "small", selected=selected.get("WHISPER_MODEL"))
     diarization_name = model_reference("PYANNOTE_MODEL", "pyannote/speaker-diarization-community-1")
     asr_ready = False
-    if packages.get("faster-whisper"):
-        asr_path = Path(asr_name).expanduser()
+    if packages.get("faster-whisper") and packages.get("ctranslate2"):
+        asr_path = Path(asr_name)
         if asr_path.is_dir():
             asr_ready = all((asr_path / name).is_file() for name in ("config.json", "model.bin"))
-        else:
-            try:
-                from faster_whisper.utils import _MODELS as whisper_models
-
-                repository = whisper_models.get(asr_name, asr_name)
-                asr_ready = "/" in repository and _cache_has_files(repository, ("config.json", "model.bin"))
-            except ImportError:
-                pass
+        elif not asr_path.is_absolute() and not asr_name.startswith(("~", ".")):
+            repository = _whisper_repository(asr_name)
+            asr_ready = "/" in repository and _cache_has_files(repository, ("config.json", "model.bin"))
 
     diarization_runtime = bool(packages.get("pyannote.audio") and packages.get("torch"))
-    diarization_path = Path(diarization_name).expanduser()
+    diarization_path = Path(diarization_name)
     diarization_ready = diarization_runtime and (
         (diarization_path.is_dir() and (diarization_path / "config.yaml").is_file())
         or (diarization_path.is_file() and diarization_path.suffix in {".yaml", ".yml"})
@@ -446,7 +473,7 @@ def model_status() -> dict:
 
 
 def resource_status() -> dict:
-    devices = _gpu_metrics()
+    devices = nvidia_metrics()
     return {
         "cpu": _cpu_metrics(),
         "memory": _memory_metrics(),

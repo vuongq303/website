@@ -14,7 +14,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import DBAPIError
 
-from .db_models import create_statement, schema_migrations
+from .db_models import COMPATIBLE_JOB_COLUMNS, add_column_statement, create_statement, metadata
 
 
 def timestamp():
@@ -25,7 +25,71 @@ class QuotaExceeded(ValueError):
     """The account has insufficient space to reserve an upload."""
 
 
+class DatabaseConfigurationError(ValueError):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class DatabaseVersionError(RuntimeError):
+    """The server is outside the supported MySQL versions."""
+
+
+class DatabaseSchemaError(RuntimeError):
+    """A schema incompatibility prevents additive initialization."""
+
+
 _MIGRATIONS = Path(__file__).resolve().parent.parent / "database" / "migrations"
+DEFAULT_MYSQL_HOST = "127.0.0.1"
+DEFAULT_MYSQL_PORT = 3306
+DEFAULT_MYSQL_DATABASE = "ai_video_translator"
+
+
+def migration_files():
+    files = sorted(_MIGRATIONS.glob("[0-9][0-9][0-9][0-9]_*.sql"))
+    if not files:
+        raise RuntimeError("Thiếu các tệp migration của MySQL.")
+    return {int(path.name.split("_", 1)[0]): path for path in files}
+
+
+def require_mysql_version(version):
+    try:
+        version_numbers = tuple(int(value) for value in version.split("-", 1)[0].split(".")[:3])
+    except (AttributeError, ValueError):
+        raise DatabaseVersionError from None
+    if "mariadb" in version.lower() or version_numbers < (8, 0, 16):
+        raise DatabaseVersionError
+
+
+def mysql_url(dsn=None):
+    dsn = dsn or os.getenv("DATABASE_URL")
+    try:
+        if dsn:
+            parsed = urlsplit(dsn)
+            if (
+                parsed.scheme not in {"mysql", "mysql+pymysql"}
+                or not parsed.hostname or not parsed.path.strip("/") or parsed.fragment
+            ):
+                raise ValueError
+            host, database = parsed.hostname, unquote(parsed.path.lstrip("/"))
+            port = parsed.port if parsed.port is not None else DEFAULT_MYSQL_PORT
+            username = unquote(parsed.username or "")
+            password = unquote(parsed.password) if parsed.password is not None else None
+        else:
+            host = os.getenv("MYSQL_HOST", DEFAULT_MYSQL_HOST).strip()
+            port = int(os.getenv("MYSQL_PORT", str(DEFAULT_MYSQL_PORT)))
+            database = os.getenv("MYSQL_DATABASE", DEFAULT_MYSQL_DATABASE).strip()
+            username, password = os.getenv("MYSQL_USER", ""), os.getenv("MYSQL_PASSWORD")
+        if not host or not database or not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        raise DatabaseConfigurationError("invalid_configuration") from None
+    if not username.strip() or password is None:
+        raise DatabaseConfigurationError("missing_configuration")
+    return URL.create(
+        "mysql+pymysql", username=username, password=password, host=host, port=port,
+        database=database, query={"charset": "utf8mb4"},
+    )
 
 _JOB_FIELDS = {
     "name", "state", "stage", "progress", "processed_seconds", "message", "error",
@@ -141,28 +205,21 @@ class Store:
 
     @cached_property
     def engine(self):
-        dsn = self.dsn or os.getenv("DATABASE_URL")
-        if dsn:
-            url = urlsplit(dsn)
-            if url.scheme not in {"mysql", "mysql+pymysql"} or not url.hostname or not url.path.strip("/"):
-                raise ValueError("DATABASE_URL phải có dạng mysql://user:password@host:port/database.")
-            settings = {
-                "host": url.hostname, "port": url.port or 3306, "database": unquote(url.path.lstrip("/")),
-                "username": unquote(url.username or ""), "password": unquote(url.password or ""),
-            }
-        else:
-            settings = {
-                "host": os.getenv("MYSQL_HOST", "127.0.0.1"), "port": int(os.getenv("MYSQL_PORT", "3306")),
-                "database": os.getenv("MYSQL_DATABASE", "vietdub"), "username": os.getenv("MYSQL_USER", "vietdub"),
-                "password": os.getenv("MYSQL_PASSWORD", ""),
-            }
+        url = mysql_url(self.dsn)
         connect_args = {"connect_timeout": 5, "binary_prefix": True}
         if ssl_ca := os.getenv("MYSQL_SSL_CA"):
             connect_args.update(ssl_ca=ssl_ca, ssl_verify_cert=True, ssl_verify_identity=True)
+        try:
+            pool_size = int(os.getenv("MYSQL_POOL_SIZE", "5"))
+            max_overflow = int(os.getenv("MYSQL_MAX_OVERFLOW", "10"))
+            if pool_size < 1 or max_overflow < 0:
+                raise ValueError
+        except ValueError:
+            raise DatabaseConfigurationError("invalid_configuration") from None
         engine = create_engine(
-            URL.create("mysql+pymysql", **settings, query={"charset": "utf8mb4"}),
+            url,
             connect_args=connect_args, isolation_level="READ COMMITTED", pool_pre_ping=True,
-            pool_size=int(os.getenv("MYSQL_POOL_SIZE", "5")), max_overflow=int(os.getenv("MYSQL_MAX_OVERFLOW", "10")),
+            pool_size=pool_size, max_overflow=max_overflow,
             pool_timeout=30, pool_recycle=1800, pool_reset_on_return=None,
         )
 
@@ -194,21 +251,35 @@ class Store:
     def initialize(self):
         with self.connect() as db:
             server = db.execute("SELECT DATABASE() AS name, VERSION() AS version").fetchone()
-            version = server["version"]
-            version_numbers = tuple(int(value) for value in version.split("-", 1)[0].split(".")[:3])
-            if "mariadb" in version.lower() or version_numbers < (8, 0, 16):
-                raise RuntimeError("Cần MySQL chính thức phiên bản 8.0.16 trở lên.")
+            require_mysql_version(server["version"])
             lock = "vietdub:schema:" + hashlib.sha256(server["name"].encode()).hexdigest()[:32]
             with db.advisory_lock(lock, timeout=30) as acquired:
                 if not acquired:
                     raise RuntimeError("Không thể khóa MySQL để khởi tạo bảng dữ liệu.")
-                db.execute(create_statement(schema_migrations))
-                applied = {row["version"] for row in db.execute("SELECT version FROM schema_migrations")}
-                migration_files = sorted(_MIGRATIONS.glob("[0-9][0-9][0-9][0-9]_*.sql"))
-                if not migration_files:
-                    raise RuntimeError("Thiếu các tệp migration của MySQL.")
-                for path in migration_files:
-                    number = int(path.name.split("_", 1)[0])
+                tables = {row["name"]: row["type"] for row in db.execute(
+                    """SELECT TABLE_NAME AS name, TABLE_TYPE AS type
+                       FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()"""
+                )}
+                for name in metadata.tables:
+                    if name in tables and tables[name] != "BASE TABLE":
+                        raise DatabaseSchemaError(f"Đối tượng {name} phải là bảng MySQL.")
+                migrations = migration_files()
+                applied = set()
+                if "schema_migrations" in tables:
+                    applied = {row["version"] for row in db.execute("SELECT version FROM schema_migrations")}
+                    if applied - migrations.keys():
+                        raise DatabaseSchemaError("Database đã áp dụng migration của một phiên bản ứng dụng mới hơn.")
+                for table in metadata.sorted_tables:
+                    if table.name not in tables:
+                        db.execute(create_statement(table))
+                job_columns = {row["name"] for row in db.execute(
+                    """SELECT COLUMN_NAME AS name FROM information_schema.COLUMNS
+                       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'jobs'"""
+                )}
+                for column in COMPATIBLE_JOB_COLUMNS:
+                    if column.name not in job_columns:
+                        db.execute(add_column_statement(column))
+                for number, path in migrations.items():
                     if number not in applied:
                         # Each plain SQL statement ends with a semicolon at the end of a line.
                         for statement in path.read_text(encoding="utf-8").split(";\n"):

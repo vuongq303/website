@@ -1,6 +1,6 @@
 -- MySQL 8.0.16+ bootstrap. Change both database references for a custom name.
-CREATE DATABASE IF NOT EXISTS `vietdub` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
-USE `vietdub`;
+CREATE DATABASE IF NOT EXISTS `ai_video_translator` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+USE `ai_video_translator`;
 
 CREATE TABLE IF NOT EXISTS schema_migrations (
 	version INTEGER UNSIGNED NOT NULL,
@@ -228,3 +228,31 @@ WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 3)
   );
 
 INSERT INTO schema_migrations (version) VALUES (3) ON DUPLICATE KEY UPDATE version = version;
+
+-- Run on the existing application database. Repairs compatible missing columns; preserves existing values.
+
+SET @repair_sql = IF(
+    EXISTS (
+        SELECT 1 FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'jobs' AND COLUMN_NAME = 'elapsed_seconds'
+    ),
+    'SELECT 1',
+    'ALTER TABLE jobs ADD COLUMN elapsed_seconds DOUBLE NOT NULL DEFAULT 0'
+);
+PREPARE repair_column FROM @repair_sql;
+EXECUTE repair_column;
+DEALLOCATE PREPARE repair_column;
+
+SET @repair_sql = IF(
+    EXISTS (
+        SELECT 1 FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'jobs' AND COLUMN_NAME = 'stage_started_at'
+    ),
+    'SELECT 1',
+    'ALTER TABLE jobs ADD COLUMN stage_started_at DATETIME(6)'
+);
+PREPARE repair_column FROM @repair_sql;
+EXECUTE repair_column;
+DEALLOCATE PREPARE repair_column;
+
+INSERT INTO schema_migrations (version) VALUES (4) ON DUPLICATE KEY UPDATE version = version;

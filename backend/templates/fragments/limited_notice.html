@@ -1,0 +1,5 @@
+{% if limited|default(false) %}
+<p class="diagnostic-alert service-notice" role="status">
+  <span><strong>Chế độ giới hạn.</strong> Xem <a href="/system">trạng thái hệ thống</a> để biết công đoạn nào cần thiết lập.</span>
+</p>
+{% endif %}

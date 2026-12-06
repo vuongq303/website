@@ -7,6 +7,7 @@
     {{ brand() }}
     <h1>{{ page_title }}</h1>
     <p>{{ 'Đăng ký để quản lý video và bản dịch của bạn.' if register else 'Mở không gian làm việc và các video của bạn.' }}</p>
+    {% include 'fragments/limited_notice.html' %}
     {% if error %}<p class="error-line" role="alert">{{ error }}</p>{% endif %}
     <form class="auth-form" method="post" action="{{ '/register' if register else '/login' }}">
       <label><span>Email</span><input type="email" name="email" value="{{ email|default('') }}" autocomplete="email" maxlength="254" required></label>
@@ -15,6 +16,7 @@
       <button class="button primary" type="submit">{{ page_title }} {{ icon('chevron',16) }}</button>
     </form>
     <p class="auth-switch">{{ 'Đã có tài khoản?' if register else 'Chưa có tài khoản?' }} <a href="{{ '/login' if register else '/register' }}">{{ 'Đăng nhập' if register else 'Đăng ký' }}</a></p>
+    {% if not limited|default(false) %}<p class="auth-switch"><a href="/system">Trạng thái hệ thống</a></p>{% endif %}
   </section>
 </main>
 {% endblock %}

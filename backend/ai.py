@@ -315,12 +315,16 @@ _ESPEAK_VOICES = (
 class VietnameseTTS:
     def __init__(self, voice_dir: str | Path | None = None):
         directory = voice_dir or os.getenv("PIPER_VOICE_DIR") or MODELS / "piper"
-        self.voice_dir = resolve_local_path(directory)
+        try:
+            self.voice_dir = resolve_local_path(directory)
+        except (OSError, RuntimeError, ValueError):
+            self.voice_dir = None
         self._piper_models = {}
 
     def _piper_installed(self, voice: str) -> bool:
         return (
-            (self.voice_dir / f"{voice}.onnx").is_file()
+            self.voice_dir is not None
+            and (self.voice_dir / f"{voice}.onnx").is_file()
             and (self.voice_dir / f"{voice}.onnx.json").is_file()
             and importlib.util.find_spec("piper_tts") is not None
         )
@@ -403,6 +407,8 @@ class VietnameseTTS:
             original.replace(target)
 
     def _synthesize_piper(self, text: str, voice: str, output: Path, rate: float) -> None:
+        if self.voice_dir is None:
+            raise AIError("PIPER_VOICE_DIR không hợp lệ. Sửa đường dẫn trong .env.")
         if not self._piper_installed(voice):
             raise AIError(f"Hãy cài Piper và tải giọng {voice} vào {self.voice_dir}.")
         try:

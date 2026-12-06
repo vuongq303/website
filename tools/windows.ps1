@@ -13,6 +13,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
 $repository = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $repository
 $venv = Join-Path $repository '.venv\Scripts\python.exe'
@@ -58,6 +61,14 @@ function Require-Executable([string]$Name, [string]$Id) {
     }
     if (-not $command) { throw "Missing $Name. Check PATH after installation." }
     return $command
+}
+
+function Find-OrInstall-OptionalTool([string]$Name, [string]$Id) {
+    try {
+        return (Require-Executable $Name $Id)
+    } catch {
+        Write-Warning "${Name}: $_. VietDub Studio can still open its diagnostics page."
+    }
 }
 
 function Find-Python311 {
@@ -108,21 +119,6 @@ function Install-Website {
     if (-not (Test-Path -LiteralPath $venv)) { Invoke-Checked $python @('-m', 'venv', '.venv') }
     Invoke-Checked $venv @('-c', $pythonCheck)
 
-    $ffmpeg = Require-Executable 'ffmpeg.exe' 'Gyan.FFmpeg'
-    $ffprobe = Require-Executable 'ffprobe.exe' 'Gyan.FFmpeg'
-    $null = Require-Executable 'ollama.exe' 'Ollama.Ollama'
-    $espeak = Require-Executable 'espeak-ng.exe' 'eSpeak-NG.eSpeak-NG'
-    if (-not $SkipBandit) { $null = Require-Executable 'git.exe' 'Git.Git' }
-    Invoke-Checked $ffmpeg @('-version')
-    Invoke-Checked $ffprobe @('-version')
-    Invoke-Checked $espeak @('--version')
-    $filters = & $ffmpeg -hide_banner -filters
-    if ($LASTEXITCODE -ne 0 -or -not ($filters -match '\bsubtitles\b') -or -not ($filters -match '\balimiter\b')) {
-        throw 'Install a full FFmpeg build with libass subtitles and alimiter.'
-    }
-    $encoders = & $ffmpeg -hide_banner -encoders
-    if ($LASTEXITCODE -ne 0 -or -not ($encoders -match '\blibx264\b')) { throw 'FFmpeg needs the libx264 encoder.' }
-
     $pytorch = '2.8.0+' + $variant
     Invoke-Checked $venv @('-m', 'pip', 'install', '--index-url', "https://download.pytorch.org/whl/$variant", "torch==$pytorch", "torchaudio==$pytorch")
     Invoke-Checked $venv @('-m', 'pip', 'install', '-r', 'requirements.txt')
@@ -132,8 +128,28 @@ function Install-Website {
         Copy-Item -LiteralPath '.env.example' -Destination '.env'
         Write-Host 'Created .env. Set the MySQL and admin credentials according to README.md.'
     }
+    $ffmpeg = Find-OrInstall-OptionalTool 'ffmpeg.exe' 'Gyan.FFmpeg'
+    $ffprobe = Find-Executable 'ffprobe.exe'
+    $null = Find-OrInstall-OptionalTool 'ollama.exe' 'Ollama.Ollama'
+    $espeak = Find-OrInstall-OptionalTool 'espeak-ng.exe' 'eSpeak-NG.eSpeak-NG'
+    if (-not $SkipBandit) { $null = Find-OrInstall-OptionalTool 'git.exe' 'Git.Git' }
+    try {
+        if ($ffmpeg) {
+            Invoke-Checked $ffmpeg @('-version')
+            $filters = & $ffmpeg -hide_banner -filters
+            if ($LASTEXITCODE -ne 0 -or -not ($filters -match '\bsubtitles\b') -or -not ($filters -match '\balimiter\b')) {
+                Write-Warning 'Use a full FFmpeg build with libass subtitles and alimiter for all export features.'
+            }
+            $encoders = & $ffmpeg -hide_banner -encoders
+            if ($LASTEXITCODE -ne 0 -or -not ($encoders -match '\blibx264\b')) { Write-Warning 'FFmpeg needs libx264 for video re-encoding.' }
+        }
+        if ($ffprobe) { Invoke-Checked $ffprobe @('-version') }
+        if ($espeak) { Invoke-Checked $espeak @('--version') }
+    } catch {
+        Write-Warning "Optional processing tool check: $_"
+    }
     Invoke-Checked $venv @('-m', 'tools.desktop', 'check')
-    Write-Host 'Install checks passed. Run download_models.bat and start.bat.'
+    Write-Host 'Python environment installed. Review the statuses above, then run start.bat.'
 }
 
 try {

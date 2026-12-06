@@ -2,7 +2,7 @@
 
 from sqlalchemy import CheckConstraint, Column, Computed, ForeignKey, Index, MetaData, Table, UniqueConstraint, text
 from sqlalchemy.dialects import mysql
-from sqlalchemy.schema import CreateTable
+from sqlalchemy.schema import CreateColumn, CreateTable
 
 metadata = MetaData()
 _TABLE_OPTIONS = {"mysql_engine": "InnoDB", "mysql_charset": "utf8mb4"}
@@ -242,6 +242,15 @@ job_subtitles = Table(
 
 BASELINE = (schema_migrations, users, sessions, jobs, uploads, logs, job_stages)
 NATIVE_WORKER = (preview_tasks, worker_heartbeats, job_timelines, job_speakers, job_segments, job_files, job_subtitles)
+
+# These additions have safe defaults for rows from earlier MySQL installations.
+COMPATIBLE_JOB_COLUMNS = (jobs.c.elapsed_seconds, jobs.c.stage_started_at)
+
+
+def add_column_statement(column):
+    dialect = mysql.dialect()
+    definition = str(CreateColumn(column).compile(dialect=dialect))
+    return f"ALTER TABLE {dialect.identifier_preparer.quote(column.table.name)} ADD COLUMN {definition}"
 
 
 def create_statement(table):

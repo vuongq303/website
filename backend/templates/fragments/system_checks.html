@@ -1,0 +1,92 @@
+{% from 'macros.html' import gb, heading, icon %}
+{% set database = database|default({}, true) %}
+{% set checks = components|default({}, true) %}
+{% set health = health|default({}, true) %}
+{% set database_ready = database.get('status') == 'ready' %}
+
+{% macro badge(status) %}
+  {% set levels = {'ready': ('pass','Sẵn sàng'), 'warning': ('warning','Cần kiểm tra'), 'failed': ('failed','Chưa sẵn sàng')} %}
+  {% set kind, label = levels.get(status, ('unknown','Chưa xác định')) %}
+  <span class="check-badge check-{{ kind }}"><i></i>{{ label }}</span>
+{% endmacro %}
+
+{% macro check(label, info, fallback_status='', detail='') %}
+<li class="check-row">
+  <div>
+    <strong>{{ label }}</strong>
+    {% set note = info.get('message') or detail %}
+    {% if note %}<p>{{ note }}</p>{% endif %}
+    {% set hint = info.get('hint') %}
+    {% if hint %}<p class="check-hint">{{ hint }}</p>{% endif %}
+  </div>
+  {{ badge(info.get('status', fallback_status)) }}
+</li>
+{% endmacro %}
+
+<div class="page-heading diagnostic-heading">
+  <div><h1>Hệ thống</h1><p>Kiểm tra dịch vụ, mô hình AI và khả năng xử lý video.</p></div>
+  <a href="{{ request.url.path if request is defined else '/system' }}" class="button quiet">{{ icon('refresh',16) }} Kiểm tra lại</a>
+</div>
+
+{% if not database_ready %}
+<section class="diagnostic-alert" aria-labelledby="limited-heading" data-database-code="{{ database.get('code','unknown') }}">
+  <span class="heading-icon">{{ icon('activity',19) }}</span>
+  <div>
+    <h2 id="limited-heading">Chế độ giới hạn</h2>
+    <p>Web server đang chạy. Cần khôi phục MySQL để đăng nhập, tải video và xử lý dự án.</p>
+  </div>
+</section>
+{% elif limited|default(false) %}
+<section class="diagnostic-alert" aria-labelledby="limited-heading">
+  <span class="heading-icon">{{ icon('activity',19) }}</span>
+  <div>
+    <h2 id="limited-heading">Chế độ giới hạn</h2>
+    <p>MySQL đã kết nối. Các công đoạn phụ thuộc vào thành phần chưa sẵn sàng sẽ được giới hạn.</p>
+  </div>
+</section>
+{% endif %}
+
+<div class="diagnostic-grid">
+  <section class="card">
+    {{ heading('server','Dịch vụ máy chủ') }}
+    <ul class="check-list">
+      {{ check('Web Server', checks.get('web',{}), 'ready') }}
+      {{ check('MySQL', database, 'ready' if database_ready else 'failed') }}
+      {{ check('Python Worker', checks.get('worker',{})) }}
+      {% if checks.get('admin_configuration') %}{{ check('Tài khoản quản trị', checks.admin_configuration) }}{% endif %}
+      {{ check('FFmpeg', checks.get('ffmpeg',{}), 'ready' if health.get('ffmpeg') else 'failed') }}
+      {{ check('FFprobe', checks.get('ffprobe',{}), 'ready' if health.get('ffprobe') else 'failed') }}
+      {{ check('Ollama', checks.get('ollama',{})) }}
+    </ul>
+  </section>
+  <section class="card">
+    {{ heading('sparkles','Mô hình AI') }}
+    <ul class="check-list">
+      {{ check('Tách âm thanh', checks.get('separation',{})) }}
+      {{ check('Nhận diện lời thoại', checks.get('asr',{})) }}
+      {{ check('Dịch lời thoại', checks.get('translation',{})) }}
+      {{ check('Lồng tiếng', checks.get('tts',{})) }}
+      {{ check('Phân biệt người nói', checks.get('diarization',{})) }}
+    </ul>
+  </section>
+  <section class="card">
+    {{ heading('monitor','Thiết bị và lưu trữ') }}
+    <ul class="check-list">
+      {% if checks.get('cpu') %}{{ check('CPU', checks.cpu) }}{% endif %}
+      {{ check('GPU và CUDA', checks.get('gpu',{})) }}
+      {{ check('Thư mục lưu trữ', checks.get('storage',{}), detail=('Dung lượng trống ' ~ gb(health.get('disk',{}).get('free_bytes'))) if health.get('disk') else '') }}
+    </ul>
+  </section>
+
+  {% if not database_ready %}
+    <section class="card recovery-card">
+      {{ heading('settings','Khôi phục MySQL') }}
+      <ol class="recovery-steps">
+        <li>Khởi động dịch vụ MySQL trên Windows.</li>
+        <li>Nếu chưa có <code>.env</code>, sao chép <code>.env.example</code> thành <code>.env</code> rồi nhập cấu hình MySQL của bạn.</li>
+        <li>Nếu cơ sở dữ liệu hoặc bảng chưa có, chạy <code>database/schema.sql</code> bằng tài khoản được cấp quyền trong MySQL Workbench, Navicat hoặc phpMyAdmin.</li>
+        <li>Chạy <code>check_system.bat</code> để kiểm tra, sau đó dùng <code>stop.bat</code> và <code>start.bat</code> để khởi động lại ứng dụng và worker.</li>
+      </ol>
+    </section>
+  {% endif %}
+</div>
