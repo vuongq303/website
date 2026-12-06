@@ -5,29 +5,7 @@
   {{ '%02d:%02d:%06.3f' | format(milliseconds // 3600000, (milliseconds // 60000) % 60, (milliseconds % 60000) / 1000) }}
 {%- endmacro %}
 
-{% macro voice_options(choices, selected) -%}
-  <option value="">Giọng mặc định</option>
-  {% if selected and selected not in choices | map(attribute='id') | list %}<option value="{{ selected }}" data-current-voice selected>{{ selected }}</option>{% endif %}
-  {% for voice in choices %}
-    <option value="{{ voice.id }}" {% if voice.id == selected %}selected{% endif %} {% if voice.available is sameas false %}disabled{% endif %}>
-      {{ voice.name }}{% if voice.region %} · {{ voice.region }}{% endif %}{% if voice.available is sameas false %} · Chưa cài{% endif %}
-    </option>
-  {% endfor %}
-{%- endmacro %}
-
-{% macro speaker_row(person, voice_choices) -%}
-  <div data-speaker-row="{{ person.get('id', '') }}">
-    <label><span>Tên nhân vật</span><input type="text" maxlength="120" data-profile-field="name" value="{{ person.get('name') or '' }}"></label>
-    <label><span>Giới tính</span><select data-profile-field="gender">
-      <option value="">Chưa gán</option>
-      <option value="male" {% if person.get('gender') == 'male' %}selected{% endif %}>Nam</option>
-      <option value="female" {% if person.get('gender') == 'female' %}selected{% endif %}>Nữ</option>
-    </select></label>
-    <label><span>Giọng đọc nhân vật</span><select data-profile-field="voice">{{ voice_options(voice_choices, person.get('voice')) }}</select></label>
-  </div>
-{%- endmacro %}
-
-{% macro segment_row(line, characters, voice_choices, completed, can_seek) -%}
+{% macro segment_row(line, characters, completed, can_seek) -%}
   {%- set speaker = line.get('speaker') or '' -%}
   {%- set speaker_label = characters.get(speaker) or speaker -%}
   {%- set start_label = timeline_time(line.get('start')) -%}
@@ -39,7 +17,7 @@
       <span class="segment-time" data-segment-time>{{ start_label }} – {{ timeline_time(line.get('end')) }}</span>
       <span class="speaker-chip" data-speaker-label {% if not speaker %}hidden{% endif %}>{{ speaker_label }}</span>
       <span class="warning-chip" data-warning-chip title="{{ warning }}" {% if not warning %}hidden{% endif %}>Cần kiểm tra</span>
-      <button class="button quiet compact segment-more" type="button" data-segment-more aria-expanded="false">Chỉnh thời gian và giọng đọc</button>
+      <button class="button quiet compact segment-more" type="button" data-segment-more aria-expanded="false">Chỉnh thời gian</button>
     </div>
     <div class="segment-lines">
       <label><span>Lời thoại gốc</span><textarea data-line-field="text" aria-label="Lời thoại gốc từ {{ start_label }}" maxlength="16000" rows="2">{{ line.get('text') or '' }}</textarea></label>
@@ -49,11 +27,6 @@
     <div class="segment-extra" data-segment-extra hidden>
       <label><span>Bắt đầu (giây)</span><input data-line-field="start" type="number" min="0" step="0.001" value="{{ line.get('start', '') }}"></label>
       <label><span>Kết thúc (giây)</span><input data-line-field="end" type="number" min="0.001" step="0.001" value="{{ line.get('end', '') }}"></label>
-      <label><span>Người nói</span><select data-line-field="speaker" aria-label="Người nói">
-        <option value="">Chưa gán</option>
-        {% for id, label in characters.items() %}<option value="{{ id }}" {% if speaker == id %}selected{% endif %}>{{ label or id }}</option>{% endfor %}
-      </select></label>
-      <label><span>Giọng đọc</span><select data-line-field="voice">{{ voice_options(voice_choices, line.get('voice')) }}</select></label>
       <label><span>Tốc độ đọc</span><input data-line-field="rate" type="number" min="0.5" max="2" step="0.01" value="{{ line.get('rate') if line.get('rate') is not none else 1 }}"></label>
       <label><span>Cao độ (bán âm)</span><input data-line-field="pitch" type="number" min="-12" max="12" step="0.1" value="{{ line.get('pitch') if line.get('pitch') is not none else 0 }}"></label>
       <button class="button quiet compact" type="button" data-voice-preview>Nghe thử giọng</button>
@@ -66,7 +39,6 @@
 {% if timeline is defined and timeline is mapping %}
   {% set segments = timeline.get('segments') or [] %}
   {% set people = timeline.get('speakers') or [] %}
-  {% set voices = voices | default([], true) %}
   {% set character_names = {} %}
   {% for person in people %}{% set _ = character_names.update({person.id: person.get('name') or person.id}) %}{% endfor %}
   {% set can_seek = job.get('files', {}).get('source') %}
@@ -78,27 +50,21 @@
     {% if not segments %}
       <p class="empty-message">Không có câu thoại để chỉnh sửa.</p>
     {% else %}
-      <details class="speaker-settings" id="speakers"{% if section in ('speakers','voices') %} open{% endif %}>
-        <summary>Giọng đọc theo nhân vật <span data-speaker-count>{{ people | length }} người nói</span></summary>
-        <div class="speaker-list" data-speaker-list>{% for person in people %}{{ speaker_row(person, voices) }}{% endfor %}</div>
-        <button class="button quiet compact add-speaker" type="button" data-add-speaker>Thêm nhân vật</button>
-      </details>
       <div class="timeline-filters">
         <label><input type="search" data-timeline-search placeholder="Tìm lời thoại hoặc nhân vật" aria-label="Tìm lời thoại hoặc nhân vật"></label>
         <label><input type="checkbox" data-warning-only> Chỉ hiện câu cần kiểm tra</label>
       </div>
       <p class="empty-message" data-timeline-empty hidden>Không tìm thấy lời thoại phù hợp.</p>
       <ol class="timeline-list" data-segment-list>
-        {% for line in segments[:40] %}{{ segment_row(line, character_names, voices, job.state == 'completed', can_seek) }}{% endfor %}
+        {% for line in segments[:40] %}{{ segment_row(line, character_names, job.state == 'completed', can_seek) }}{% endfor %}
       </ol>
       <div class="pagination" data-timeline-pages {% if segments | length <= 40 %}hidden{% endif %}>
         <button type="button" class="button quiet compact" data-page-step="-1" aria-label="Trang trước" disabled>Trước</button>
         <span data-page-number aria-live="polite">Trang 1 / {{ ((segments | length) + 39) // 40 }}</span>
         <button type="button" class="button quiet compact" data-page-step="1" aria-label="Trang sau">Sau</button>
       </div>
-      <template data-segment-template>{{ segment_row({}, {}, voices, false, can_seek) }}</template>
-      <template data-speaker-template>{{ speaker_row({}, voices) }}</template>
-      <template data-timeline-state>{{ {'segments': segments, 'speakers': people, 'voices': voices} | tojson }}</template>
+      <template data-segment-template>{{ segment_row({}, {}, false, can_seek) }}</template>
+      <template data-timeline-state>{{ {'segments': segments, 'speaker_names': character_names} | tojson }}</template>
     {% endif %}
   </section>
 {% endif %}

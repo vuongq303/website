@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from importlib.metadata import PackageNotFoundError, version
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -11,8 +12,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 from .desktop import ROOT, executable, local_json, local_ollama, settings_path
 
@@ -23,6 +26,14 @@ WHISPER_REPOS = {
 }
 VIVOS_NAME = "vi_VN-vivos-x_low"
 VIVOS_FOLDER = "vi/vi_VN/vivos/x_low"
+VAIS_NAME = "vi_VN-vais1000-medium"
+VAIS_ARCHIVE = f"vits-piper-{VAIS_NAME}"
+VAIS_ARCHIVE_SHA256 = "fa1367710767d36ed5cf13b4a449e20c35ffd12791c2e47c2e64142bfa55551a"
+VAIS_FILES = {
+    f"{VAIS_NAME}.onnx.json": (f"{VAIS_NAME}.onnx.json", "fafb9da1354ed4b77c31af228ed41fb41cd825c14cffa105454b25e6ae751ee0"),
+    "MODEL_CARD": (f"{VAIS_NAME}.MODEL_CARD", "302db8a930ffc2b1c2181db26deaf8272116eca2b08b8f80da6375b0a994af7b"),
+    f"{VAIS_NAME}.onnx": (f"{VAIS_NAME}.onnx", "df1512ef3265609f147ae23726b8c8867c6d28e60acb9ffca3545e11783b809f"),
+}
 
 
 def digest_file(path: Path, algorithm: str) -> str:
@@ -34,6 +45,42 @@ def digest_file(path: Path, algorithm: str) -> str:
         while chunk := source.read(1024 * 1024):
             digest.update(chunk)
         return digest.hexdigest()
+
+
+def install_release_asset(url: str, target: Path, sha256: str) -> None:
+    if target.is_file():
+        if digest_file(target, "sha256") == sha256:
+            print(f"Đã xác minh mô hình hiện có: {target.name}.")
+            return
+        raise RuntimeError(f"SHA-256 của {target.name} không khớp. Di chuyển tệp này để tải lại bản chính thức.")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".download-", dir=target.parent) as temporary:
+        staged = Path(temporary) / target.name
+        with urlopen(url, timeout=45) as source, staged.open("xb") as output:
+            size = source.headers.get("Content-Length", "")
+            if size.isdigit() and shutil.disk_usage(target.parent).free < int(size) + 16 * 1024**2:
+                raise RuntimeError(f"Không đủ dung lượng để tải {target.name}.")
+            shutil.copyfileobj(source, output, 1024 * 1024)
+        if digest_file(staged, "sha256") != sha256:
+            raise RuntimeError(f"SHA-256 của {target.name} không khớp với bản phát hành chính thức.")
+        staged.replace(target)
+    print(f"Đã tải và xác minh {target.name}.")
+
+
+def install_speaker_embedding() -> None:
+    from backend.speakers import SPEAKER_MODEL_SHA256, SPEAKER_MODEL_URL, speaker_embedding_model
+
+    install_release_asset(SPEAKER_MODEL_URL, speaker_embedding_model(), SPEAKER_MODEL_SHA256)
+
+
+def install_diarization(models: Path) -> None:
+    from huggingface_hub import get_token
+
+    token = get_token()
+    target = settings_path("PYANNOTE_MODEL", str(models / "pyannote" / "community-1"))
+    if not token and not (target / ".verified.json").is_file():
+        raise RuntimeError("Hãy chấp nhận điều khoản Community-1 và thiết lập token Hugging Face chỉ đọc.")
+    install_hf("pyannote/speaker-diarization-community-1", target, {"config.yaml"}, token=token, include_all=True)
 
 
 def safe_path(value: str) -> PurePosixPath:
@@ -113,6 +160,56 @@ def install_hf(repo: str, target: Path, required: set[str], *, manifest_name=".v
     print(f"Đã tải và xác minh {repo} ({info.sha[:10]}).")
 
 
+def install_vieneu(models: Path) -> None:
+    from backend.tts_models import VIENEU_CODEC_FILES, VIENEU_CODEC_REPO, VIENEU_GRAPH_FILES, VIENEU_MODEL_REPO, VIENEU_VERSION
+
+    target = settings_path("VIENEU_MODEL_DIR", str(models / "vieneu-v3-turbo"))
+    install_hf(VIENEU_MODEL_REPO, target, {f"onnx_update/{name}" for name in VIENEU_GRAPH_FILES})
+    install_hf(VIENEU_CODEC_REPO, target / "codec", set(VIENEU_CODEC_FILES))
+    try:
+        if version("vieneu") == VIENEU_VERSION:
+            return
+    except PackageNotFoundError:
+        pass
+    if sys.prefix == sys.base_prefix:
+        raise RuntimeError("Chạy install.bat để tạo .venv trước khi cài SDK VieNeu-TTS.")
+    subprocess.run([sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input", "install",
+                    "-r", str(ROOT / "requirements.txt"), f"vieneu=={VIENEU_VERSION}"], check=True)
+
+
+def install_vais(target: Path) -> None:
+    missing = {}
+    for name, (local_name, checksum) in VAIS_FILES.items():
+        path = target / local_name
+        if not path.is_file():
+            missing[f"{VAIS_ARCHIVE}/{name}"] = (local_name, checksum)
+        elif digest_file(path, "sha256") != checksum:
+            raise RuntimeError(f"SHA-256 của {path.name} không khớp. Di chuyển tệp này để tải giọng chính thức.")
+    if not missing:
+        print(f"Đã xác minh giọng neural có sẵn: {VAIS_NAME}.")
+        return
+
+    target.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".piper-", dir=target.parent) as temporary:
+        stage = Path(temporary)
+        archive = stage / f"{VAIS_ARCHIVE}.tar.bz2"
+        url = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/{archive.name}"
+        install_release_asset(url, archive, VAIS_ARCHIVE_SHA256)
+        with tarfile.open(archive, "r|bz2") as bundle:
+            for member in bundle:
+                if member.name in missing and member.isfile():
+                    name, _ = missing[member.name]
+                    with bundle.extractfile(member) as data, (stage / name).open("xb") as output:
+                        shutil.copyfileobj(data, output, 1024 * 1024)
+        for name, checksum in missing.values():
+            path = stage / name
+            if not path.is_file() or digest_file(path, "sha256") != checksum:
+                raise RuntimeError(f"SHA-256 của {name} không khớp với bản phát hành chính thức.")
+        for name, _ in missing.values():
+            (stage / name).replace(target / name)
+    print(f"Đã cài giọng neural {VAIS_NAME}.")
+
+
 def ollama_manifest(model: str) -> tuple[Path, Path]:
     if not re.fullmatch(r"[A-Za-z0-9][\w.-]*(?:/[A-Za-z0-9][\w.-]*){0,2}(?::[A-Za-z0-9][\w.-]*)?", model):
         raise ValueError("OLLAMA_MODEL không phải tên mô hình hợp lệ.")
@@ -179,22 +276,27 @@ def main() -> int:
     bandit = parser.add_mutually_exclusive_group()
     bandit.add_argument("--skip-bandit", action="store_true", help="Bỏ qua BandIt khi tải các mô hình còn lại.")
     bandit.add_argument("--bandit-only", action="store_true", help="Chỉ tải và xác minh checkpoint BandIt v2 chính thức.")
-    parser.add_argument("--piper", action="store_true")
+    bandit.add_argument("--tts-only", action="store_true", help="Chỉ chuẩn bị mô hình giọng đọc neural và WeSpeaker.")
+    parser.add_argument("--piper", action="store_true", help="Tải thêm giọng Piper VIVOS cho dự án cũ.")
     parser.add_argument("--diarization", action="store_true")
     args = parser.parse_args()
     os.chdir(ROOT)
     os.environ["HF_HUB_OFFLINE"] = "0"
     failures = []
 
-    def provision(name, install, *parameters, **options):
+    def provision(name, install, *parameters, required=True, **options):
         try:
             install(*parameters, **options)
         except Exception as error:
-            failures.append(name)
+            if required:
+                failures.append(name)
             message = str(error)
             if token := os.getenv("HF_TOKEN"):
                 message = message.replace(token, "[đã ẩn]")
-            print(f"{name}: {message}", file=sys.stderr)
+            level = "Lỗi" if required else "Cảnh báo"
+            print(f"{level} · {name}: {message}", file=sys.stderr)
+            return False
+        return True
 
     if args.bandit_only:
         if args.piper or args.diarization:
@@ -203,29 +305,40 @@ def main() -> int:
         return int(bool(failures))
 
     models = settings_path("VIDEO_TRANSLATOR_MODELS", "models")
+    piper = settings_path("PIPER_VOICE_DIR", str(models / "piper"))
+
+    def install_tts_models():
+        piper_ready = provision("Piper VAIS 1000", install_vais, piper, required=False)
+        vieneu_ready = provision("VieNeu-TTS v3 Turbo", install_vieneu, models, required=False)
+        if not vieneu_ready:
+            if piper_ready:
+                print("Giọng neural sẵn có: Piper VAIS 1000 medium.")
+            else:
+                failures.append("Giọng neural tiếng Việt")
+                print("Chưa chuẩn bị được giọng neural tiếng Việt. Kiểm tra các lỗi tải mô hình phía trên.", file=sys.stderr)
+        if args.piper:
+            provision("Piper VIVOS", install_hf, "rhasspy/piper-voices", piper,
+                      {f"{VIVOS_FOLDER}/{VIVOS_NAME}.onnx", f"{VIVOS_FOLDER}/{VIVOS_NAME}.onnx.json"},
+                      manifest_name=f".{VIVOS_NAME}.verified.json", flatten=True)
+
+    if args.tts_only:
+        provision("WeSpeaker", install_speaker_embedding)
+        install_tts_models()
+        if args.diarization:
+            provision("Community-1", install_diarization, models)
+        return int(bool(failures))
+
     size = os.getenv("WHISPER_SIZE", "small")
     if size not in WHISPER_REPOS:
         parser.error("WHISPER_SIZE cần là tiny, base, small, medium, large-v2 hoặc large-v3.")
     whisper = settings_path("WHISPER_MODEL", str(models / "whisper" / size))
     provision("Faster-Whisper", install_hf, WHISPER_REPOS[size], whisper,
               {"config.json", "model.bin", "tokenizer.json"}, include_all=True)
+    provision("WeSpeaker", install_speaker_embedding)
     provision("Ollama", install_ollama)
-    if args.piper:
-        piper = settings_path("PIPER_VOICE_DIR", str(models / "piper"))
-        provision("Piper", install_hf, "rhasspy/piper-voices", piper,
-                  {f"{VIVOS_FOLDER}/{VIVOS_NAME}.onnx", f"{VIVOS_FOLDER}/{VIVOS_NAME}.onnx.json"},
-                  manifest_name=f".{VIVOS_NAME}.verified.json", flatten=True)
+    install_tts_models()
     if args.diarization:
-        def install_diarization():
-            from huggingface_hub import get_token
-
-            token = get_token()
-            diarization = settings_path("PYANNOTE_MODEL", str(models / "pyannote" / "community-1"))
-            if not token and not (diarization / ".verified.json").is_file():
-                raise RuntimeError("Hãy chấp nhận điều khoản Community-1 và thiết lập token Hugging Face chỉ đọc.")
-            install_hf("pyannote/speaker-diarization-community-1", diarization, {"config.yaml"}, token=token, include_all=True)
-
-        provision("Community-1", install_diarization)
+        provision("Community-1", install_diarization, models)
     else:
         print("Community-1 cần quyền truy cập Hugging Face. Dùng download_models.bat -Diarization khi cần.")
     if not args.skip_bandit:

@@ -10,7 +10,7 @@
     <a href="/upload" class="button quiet">{{ icon('plus') }} Video mới</a>
   </div>
   <nav class="project-nav" aria-label="Chức năng dự án">
-  {% for key, anchor, text in [('preview','preview','Xem trước'),('timeline','timeline','Chỉnh lời thoại'),('speakers','speakers','Nhân vật'),('voices','speakers','Giọng đọc'),('audio','audio','Trộn âm thanh')] %}
+  {% for key, anchor, text in [('preview','preview','Xem trước'),('timeline','timeline','Chỉnh lời thoại'),('audio','audio','Trộn âm thanh')] %}
     <a class="button quiet compact" href="/projects/{{ job.id }}/{{ key }}#{{ anchor }}"{% if section == key %} aria-current="page"{% endif %}>{{ text }}</a>
   {% endfor %}
   </nav>

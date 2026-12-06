@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import suppress
+from functools import lru_cache
 import hashlib
 import json
 import logging
@@ -29,6 +30,9 @@ Progress = Callable[[float], None]
 RATE = 48000
 CHANNELS = 2
 STEMS = ("dialogue", "music", "effects")
+SPEECH_TIMING_REVISION = "speech-stretch-fade-v1"
+_SPEECH_FADE_SAMPLES = round(0.008 * RATE)
+_SPEECH_TAIL_FLOOR = 0.0001  # −80 dBFS
 BANDIT_CONFIG = "configs/models/bandit-mus64.yaml"
 _BANDIT_RUNTIME_REVISION = "mus64-48000-stereo-batch-8s-1s-overlap-v2"
 _BANDIT_STEMS = {"dialogue": "speech", "music": "music", "effects": "sfx"}
@@ -628,11 +632,44 @@ def _write_bandit_stems(source, checkpoint, mixture, outputs, cache, device) -> 
             print(f"out_time_us={round((offset + hop) * 1_000_000 / RATE)}", flush=True)
 
 
-def _transform_clip(source: Path, dst: Path, tempo: float, pitch: float, check) -> None:
+@lru_cache(maxsize=4)
+def _has_rubberband(ffmpeg: str) -> bool:
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-h", "filter=rubberband"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=5, creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and any(
+        line.strip() == "Filter rubberband" for line in (result.stdout + result.stderr).splitlines()
+    )
+
+
+def speech_timing_identity() -> str:
+    engine = "rubberband" if _has_rubberband(executable("FFMPEG_PATH", "ffmpeg")) else "atempo"
+    return f"{SPEECH_TIMING_REVISION}/{engine}"
+
+
+def _speech_filters(tempo: float, pitch: float, use_rubberband: bool) -> list[str]:
+    filters = [f"aresample={RATE}"]
+    if abs(tempo - 1) <= 1e-5 and abs(pitch) <= 1e-5:
+        return filters
+
+    # Let the stretcher flush its final analysis window past the last phoneme.
+    # Only the added quiet tail is removed after inspecting the rendered samples.
+    filters.append("apad=pad_dur=0.16")
     ratio = 2 ** (pitch / 12)
+    if use_rubberband:
+        return [
+            *filters,
+            f"rubberband=tempo={tempo:.8f}:pitch={ratio:.8f}:transients=mixed:"
+            "formant=preserved:pitchq=quality:channels=together",
+        ]
+
     pitch_rate = round(RATE * ratio)
     remaining = tempo / (pitch_rate / RATE)
-    filters = [f"aresample={RATE}"]
     if pitch_rate != RATE:
         filters.extend([f"asetrate={pitch_rate}", f"aresample={RATE}"])
     while remaining > 2:
@@ -643,10 +680,89 @@ def _transform_clip(source: Path, dst: Path, tempo: float, pitch: float, check) 
         remaining *= 2
     if abs(remaining - 1) > 1e-5:
         filters.append(f"atempo={remaining:.8f}")
-    _ffmpeg(
-        [*_ffmpeg_input(source), "-map", "0:a:0", "-af", ",".join(filters), *_wav_options(), str(dst)],
-        check,
+    return filters
+
+
+def _finish_speech_clip(raw: Path, output: Path, nominal_frames: int, check: Check | None) -> int:
+    import numpy as np
+    import soundfile as sf
+
+    block_size = RATE * 4
+    with sf.SoundFile(raw) as reader:
+        rendered_frames = len(reader)
+        if not rendered_frames:
+            raise MediaError("FFmpeg đã tạo giọng đọc rỗng.")
+        end = nominal_frames
+        reader.seek(min(nominal_frames, rendered_frames))
+        # Scan only the added tail. A low threshold keeps quiet fricatives and
+        # breath instead of clipping to an estimated end time.
+        while reader.tell() < rendered_frames:
+            if check:
+                check()
+            offset = reader.tell()
+            block = reader.read(block_size, dtype="float32", always_2d=True)
+            if len(block) == 0:
+                break
+            positions = np.flatnonzero(np.any(np.abs(block) > _SPEECH_TAIL_FLOOR, axis=1))
+            if positions.size:
+                end = max(end, offset + int(positions[-1]) + 1 + _SPEECH_FADE_SAMPLES)
+        fade = min(_SPEECH_FADE_SAMPLES, end // 4)
+        ramp = np.sin(np.linspace(0.0, math.pi / 2, fade, dtype=np.float32)) ** 2
+        output_format = "RF64" if end * CHANNELS * 4 + 1024 >= 2 ** 32 else "WAV"
+        reader.seek(0)
+        with sf.SoundFile(output, "w", RATE, CHANNELS, subtype="FLOAT", format=output_format) as writer:
+            for offset in range(0, end, block_size):
+                if check:
+                    check()
+                count = min(block_size, end - offset)
+                block = reader.read(count, dtype="float32", always_2d=True)
+                if len(block) != count:
+                    block = np.pad(block, ((0, count - len(block)), (0, 0)))
+                if offset < fade:
+                    first = min(count, fade - offset)
+                    block[:first] *= ramp[offset:offset + first, None]
+                if offset + count > end - fade:
+                    first = max(0, end - fade - offset)
+                    ramp_start = offset + first - (end - fade)
+                    block[first:] *= ramp[::-1][ramp_start:ramp_start + count - first, None]
+                writer.write(block)
+    return end
+
+
+def transform_speech(source, destination, *, tempo=1.0, pitch=0.0, check=None) -> float:
+    """Retime speech without changing its pitch by default, and report the actual length."""
+    import soundfile as sf
+
+    if not 0.25 <= tempo <= 4 or not -12 <= pitch <= 12:
+        raise MediaError("Tốc độ hoặc cao độ giọng nằm ngoài phạm vi hỗ trợ.")
+    source, destination = Path(source), Path(destination).resolve()
+    info = sf.info(source)
+    if not info.frames or not info.samplerate:
+        raise MediaError("Giọng đọc nguồn không có mẫu âm thanh.")
+    nominal = max(1, round(info.frames * RATE / (info.samplerate * tempo)))
+    if check:
+        check()
+    use_rubberband = (
+        (abs(tempo - 1) > 1e-5 or abs(pitch) > 1e-5)
+        and _has_rubberband(executable("FFMPEG_PATH", "ffmpeg"))
     )
+    with tempfile.TemporaryDirectory(prefix="retime-", dir=destination.parent) as directory:
+        raw = Path(directory) / "stretched.wav"
+        completed = Path(directory) / "speech.wav"
+        output_args = ["-ar", str(RATE), "-ac", str(CHANNELS), "-c:a", "pcm_f32le", "-rf64", "auto", str(raw)]
+        input_args = [*_ffmpeg_input(source), "-map", "0:a:0", "-af"]
+        try:
+            _ffmpeg([*input_args, ",".join(_speech_filters(tempo, pitch, use_rubberband)), *output_args], check)
+        except MediaError as error:
+            if not use_rubberband or "rubberband" not in str(error).lower():
+                raise
+            _LOGGER.warning("Rubber Band gặp lỗi khi đổi tốc độ. Dùng bộ lọc atempo.")
+            _ffmpeg([*input_args, ",".join(_speech_filters(tempo, pitch, False)), *output_args], check)
+        frames = _finish_speech_clip(raw, completed, nominal, check)
+        if check:
+            check()
+        completed.replace(destination)
+    return frames / RATE
 
 
 def build_dialogue(clips, dst, total_duration, check=None, progress=None) -> None:
@@ -662,17 +778,25 @@ def build_dialogue(clips, dst, total_duration, check=None, progress=None) -> Non
     try:
         with tempfile.TemporaryDirectory(prefix="dub-", dir=dst.parent) as workspace:
             prepared = []
-            for number, clip in enumerate(sorted(clips, key=lambda item: item["start"])):
-                tempo = float(clip.get("tempo", 1))
-                pitch = float(clip.get("pitch", 0))
-                if not 0.25 <= tempo <= 4 or not -12 <= pitch <= 12:
-                    raise MediaError("Tốc độ hoặc cao độ giọng nằm ngoài phạm vi hỗ trợ.")
+            for number, clip in enumerate(clips):
                 start = max(0, round(float(clip["start"]) * RATE))
-                if start >= count:
-                    continue
-                rendered = Path(workspace) / f"{number}.wav"
-                _transform_clip(Path(clip["path"]), rendered, tempo, pitch, check)
-                prepared.append((start, start + sf.info(rendered).frames, rendered))
+                if clip.get("prepared"):
+                    rendered = Path(clip["path"])
+                else:
+                    rendered = Path(workspace) / f"{number}.wav"
+                    transform_speech(
+                        clip["path"], rendered, tempo=float(clip.get("tempo", 1)),
+                        pitch=float(clip.get("pitch", 0)), check=check,
+                    )
+                info = sf.info(rendered)
+                if info.samplerate != RATE or info.channels != CHANNELS or not info.frames:
+                    raise MediaError("Đoạn thoại đã xử lý phải là WAV stereo 48 kHz.")
+                if start + info.frames > count + 1:
+                    raise MediaError("Đoạn thoại vượt cuối video. Dời hoặc rút gọn câu để giữ trọn lời.")
+                # An exact time on the timeline can round up by one sample.
+                start = max(0, min(start, count - info.frames))
+                prepared.append((start, start + info.frames, rendered))
+            prepared.sort(key=lambda clip: clip[0])
 
             with sf.SoundFile(
                 working, mode="w", samplerate=RATE, channels=CHANNELS, format=output_format, subtype="FLOAT",
@@ -725,7 +849,7 @@ def mix_audio(stems, dst, levels, total_duration, check=None, progress=None) -> 
     labels = "".join(f"[a{index}]" for index in range(len(filters)))
     filters.append(
         f"{labels}amix=inputs={len(filters)}:normalize=0:duration=longest:dropout_transition=0,"
-        f"alimiter=limit=0.891:level=0:latency=1,apad=whole_dur={total_duration:.6f},"
+        f"alimiter=limit=0.84:attack=5:release=75:level=0:latency=1,apad=whole_dur={total_duration:.6f},"
         f"atrim=duration={total_duration:.6f}[mix]"
     )
     try:

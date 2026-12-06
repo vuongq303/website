@@ -1,0 +1,205 @@
+"""Vietnamese pronunciation preparation and the offline VieNeu preset engine."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import unicodedata
+from functools import lru_cache
+from pathlib import Path
+
+VIENEU_VERSION = "3.8.7"
+VIENEU_MODEL_REPO = "pnnbao-ump/VieNeu-TTS-v3-Turbo"
+VIENEU_CODEC_REPO = "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX"
+VIENEU_GRAPH_FILES = (
+    "vieneu_prefill.onnx", "vieneu_decode_step.onnx", "vieneu_acoustic_cached.onnx",
+    "vieneu_backbone_shared.data", "vieneu_v3_heads.npz", "config.json", "tokenizer.json",
+)
+VIENEU_CODEC_FILES = (
+    "moss_audio_tokenizer_decode_full.onnx", "moss_audio_tokenizer_decode_shared.data",
+)
+VIENEU_SAMPLE_RATE = 48_000
+_VOICE_DATA = Path("assets") / "voices_v3_turbo.json"
+_DEFAULT_PRESET = {"name": "Hải Đăng", "gender": "male", "region": "Bắc", "style": "tu_nhien"}
+_REGIONS = {"Bắc": "Miền Bắc", "Trung": "Miền Trung", "Nam": "Miền Nam"}
+_CUES = re.compile(r"\[(cười|thở dài|hắng giọng)\]", re.IGNORECASE)
+_CONTROLS = str.maketrans({"\u200b": None, "\u2060": None, "\ufeff": None, "\u00a0": " "})
+_DIGITS = ("không", "một", "hai", "ba", "bốn", "năm", "sáu", "bảy", "tám", "chín")
+_CLOCK = re.compile(r"(?<![\w:/])([01]?[0-9]|2[0-3]):([0-5][0-9])(?![\w:/])")
+_DEGREES = re.compile(
+    r"(?<![\w.,+−-])([+−-]?)([0-9]{1,3})(?:[.,]([0-9]{1,2}))?[ \t]*°[ \t]*([CF])\b", re.IGNORECASE,
+)
+
+
+def _small_number(value: int) -> str:
+    hundreds, rest = divmod(value, 100)
+    tens, units = divmod(rest, 10)
+    words = []
+    if hundreds:
+        words.extend((_DIGITS[hundreds], "trăm"))
+    if tens == 1:
+        words.append("mười")
+    elif tens > 1:
+        words.extend((_DIGITS[tens], "mươi"))
+    elif hundreds and units:
+        words.append("lẻ")
+    if units or not words:
+        if tens > 1 and units == 1:
+            words.append("mốt")
+        elif tens and units == 5:
+            words.append("lăm")
+        else:
+            words.append(_DIGITS[units])
+    return " ".join(words)
+
+
+def _speak_clock(match: re.Match) -> str:
+    hour, minute = map(int, match.groups())
+    text = f"{_small_number(hour)} giờ"
+    if minute:
+        text += f" {_small_number(minute)} phút"
+    return text
+
+
+def _speak_degrees(match: re.Match) -> str:
+    sign, whole, decimals, unit = match.groups()
+    prefix = {"-": "âm ", "−": "âm ", "+": "dương "}.get(sign, "")
+    number = _small_number(int(whole))
+    if decimals:
+        number += " phẩy " + " ".join(_DIGITS[int(digit)] for digit in decimals)
+    return f"{prefix}{number} độ {'xê' if unit.upper() == 'C' else 'ép'}"
+
+
+def spoken_text(value: str, *, support_cues: bool = False) -> str:
+    """Keep sentence boundaries and punctuation while removing subtitle formatting."""
+    text = unicodedata.normalize("NFC", value).translate(_CONTROLS)
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("…", "...")
+    text = re.sub(r"</?(?:i|b|u)>", "", text, flags=re.IGNORECASE)
+    if support_cues:
+        text = _CUES.sub(lambda match: f"[{match[1].lower()}]", text)
+    else:
+        text = _CUES.sub("", text)
+    text = _CLOCK.sub(_speak_clock, text)
+    text = _DEGREES.sub(_speak_degrees, text.replace("℃", "°C").replace("℉", "°F"))
+    text = re.sub(r"[\t ]+", " ", text)
+    text = re.sub(r" *\n *", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = re.sub(r" +([,.!?;:])", r"\1", text).strip()
+    text = re.sub(r"([!?])\1+", r"\1", text)
+    if not text or not any(char.isalnum() for char in text):
+        return ""
+    if not re.search(r"[.!?][”’\"')\]]*$", text):
+        text += "."
+    return text
+
+
+def _presets_file() -> Path | None:
+    package = importlib.util.find_spec("vieneu")
+    if package is None or not package.submodule_search_locations:
+        return None
+    return Path(next(iter(package.submodule_search_locations))) / _VOICE_DATA
+
+
+@lru_cache(maxsize=4)
+def _read_presets(path: Path, stamp: int) -> tuple[dict, str | None]:
+    with path.open(encoding="utf-8") as handle:
+        data = json.load(handle)
+    return data["presets"], data.get("default_voice")
+
+
+def _presets() -> tuple[dict, str | None]:
+    try:
+        path = _presets_file()
+        if path is not None:
+            return _read_presets(path, path.stat().st_mtime_ns)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return {}, None
+
+
+def _preset_id(name: str) -> str:
+    ascii_name = unicodedata.normalize("NFD", name.casefold().replace("đ", "d")).encode("ascii", "ignore").decode()
+    return "vieneu-" + re.sub(r"[^a-z0-9]+", "-", ascii_name).strip("-")
+
+
+def vieneu_files(directory: Path | None) -> tuple[Path, ...]:
+    if directory is None:
+        return ()
+    return tuple(directory / "onnx_update" / file for file in VIENEU_GRAPH_FILES) + tuple(
+        directory / "codec" / file for file in VIENEU_CODEC_FILES
+    )
+
+
+def vieneu_available(directory: Path | None) -> bool:
+    files = vieneu_files(directory)
+    try:
+        return bool(files) and all(path.is_file() and path.stat().st_size > 0 for path in files) and bool(_presets()[0])
+    except OSError:
+        return False
+
+
+def vieneu_voices(directory: Path | None) -> list[dict]:
+    presets, default = _presets()
+    available = vieneu_available(directory)
+    if not presets:
+        presets = {_DEFAULT_PRESET["name"]: _DEFAULT_PRESET}
+        default = _DEFAULT_PRESET["name"]
+    names = sorted(presets, key=lambda name: (name != default, presets[name].get("featured") or 999))
+    return [
+        {
+            "id": _preset_id(name),
+            "name": name,
+            "gender": presets[name].get("gender") or "unknown",
+            "region": _REGIONS.get(presets[name].get("region"), "Việt Nam"),
+            "description": presets[name].get("description", ""),
+            "engine": "vieneu",
+            "quality": "neural",
+            "automatic": True,
+            "available": available,
+            "sample_rate": VIENEU_SAMPLE_RATE,
+            "emotion_cues": True,
+        }
+        for name in names
+    ]
+
+
+class VieNeuPresets:
+    """The pinned SDK's ONNX engine with explicit local graph and codec paths."""
+
+    def __init__(self, directory: Path):
+        import onnxruntime as ort
+        from vieneu._v3_turbo_engine.onnx_runtime_lite import OnnxV3LiteEngine
+
+        class OfflinePresetEngine(OnnxV3LiteEngine):
+            # This optional feature only processes user reference recordings.
+            def _load_denoiser(self):
+                return None
+
+        ort.disable_telemetry_events()
+        self.engine = OfflinePresetEngine(
+            checkpoint_path=str(directory),
+            onnx_dir=str(directory / "onnx_update"),
+            codec_dir=str(directory / "codec"),
+        )
+        self.presets = {_preset_id(name): value for name, value in _presets()[0].items()}
+
+    def generate(self, text, voice, check=None):
+        import numpy as np
+        from vieneu_utils.core_utils import gaps_to_silence, join_audio_chunks, strip_encoder_pad_frame
+        from vieneu_utils.phonemize_text import normalize_to_chunks_v3_with_gaps
+
+        preset = self.presets[voice]
+        embedding = np.asarray(preset["speaker_emb"], dtype=np.float32)
+        codes = preset.get("codes")
+        if codes is not None:
+            codes = strip_encoder_pad_frame(np.asarray(codes, dtype=np.int64))
+        chunks, gaps = normalize_to_chunks_v3_with_gaps(text, max_chars=240)
+        audio = []
+        for chunk in chunks:
+            if check:
+                check()
+            audio.append(self.engine.infer(text=chunk, speaker_emb=embedding, ref_codes=codes))
+        if not audio:
+            return np.empty(0, dtype=np.float32)
+        return join_audio_chunks(audio, VIENEU_SAMPLE_RATE, silence_ps=gaps_to_silence(gaps))

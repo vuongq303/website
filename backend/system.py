@@ -457,14 +457,28 @@ def _selected_models() -> dict:
         return {}
 
 
+def local_pyannote_available() -> bool:
+    from importlib.util import find_spec
+
+    if not find_spec("pyannote") or not find_spec("pyannote.audio") or not find_spec("torch"):
+        return False
+    reference = model_reference("PYANNOTE_MODEL", "pyannote/speaker-diarization-community-1")
+    path = Path(reference)
+    return bool(
+        (path.is_dir() and (path / "config.yaml").is_file())
+        or (path.is_file() and path.suffix in {".yaml", ".yml"})
+        or ("/" in reference and _cache_has_files(reference, ("config.yaml",)))
+    )
+
+
 def model_status() -> dict:
     from .ai import VietnameseTTS
+    from .speakers import speaker_embedding_available
 
     packages = processing_packages()
     selected = _selected_models()
     translation = ollama_status(selected.get("OLLAMA_MODEL"))
     asr_name = model_reference("WHISPER_MODEL", "small", selected=selected.get("WHISPER_MODEL"))
-    diarization_name = model_reference("PYANNOTE_MODEL", "pyannote/speaker-diarization-community-1")
     asr_ready = False
     if packages.get("faster-whisper") and packages.get("ctranslate2"):
         asr_path = Path(asr_name)
@@ -474,15 +488,10 @@ def model_status() -> dict:
             repository = _whisper_repository(asr_name)
             asr_ready = "/" in repository and _cache_has_files(repository, ("config.json", "model.bin"))
 
-    diarization_runtime = bool(packages.get("pyannote.audio") and packages.get("torch"))
-    diarization_path = Path(diarization_name)
-    diarization_ready = diarization_runtime and (
-        (diarization_path.is_dir() and (diarization_path / "config.yaml").is_file())
-        or (diarization_path.is_file() and diarization_path.suffix in {".yaml", ".yml"})
-        or ("/" in diarization_name and _cache_has_files(diarization_name, ("config.yaml",)))
-    )
+    diarization_ready = local_pyannote_available() or speaker_embedding_available()
     voices = VietnameseTTS().voices()
-    available_voices = [voice["id"] for voice in voices if voice.get("available", True)]
+    available_voices = [voice["id"] for voice in voices if voice.get("available", True)
+                        and voice.get("quality") == "neural" and voice.get("automatic", True)]
     bandit = bandit_status(packages)
 
     def entry(name: str, installed: bool) -> dict:
@@ -497,8 +506,8 @@ def model_status() -> dict:
                 "ready" if translation["installed"] else "missing"
             ),
         },
-        "tts": {**entry("Piper / eSpeak NG", bool(available_voices)), "voices": available_voices},
-        "diarization": entry(_model_label(diarization_name), diarization_ready),
+        "tts": {**entry("VieNeu-TTS / Piper medium", bool(available_voices)), "voices": available_voices},
+        "diarization": entry("WeSpeaker / pyannote Community-1", diarization_ready),
         "separation": {**entry("BandIt v2 · checkpoint-multi", bandit["ready"]), **bandit},
     }
 
@@ -522,6 +531,8 @@ def resource_status() -> dict:
 
 
 def health() -> dict:
+    from .speakers import speaker_embedding_available
+
     packages = processing_packages()
     return {
         "status": "ok",
@@ -531,6 +542,6 @@ def health() -> dict:
         "packages": packages,
         "disk": storage_status(),
         "ollama": ollama_status(_selected_models().get("OLLAMA_MODEL")),
-        "diarization": packages["pyannote.audio"] is not None and packages["torch"] is not None,
+        "diarization": local_pyannote_available() or speaker_embedding_available(),
         "separation": bandit_status(packages)["ready"],
     }

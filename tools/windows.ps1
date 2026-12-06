@@ -8,6 +8,7 @@ param(
     [switch]$Piper,
     [switch]$SkipBandit,
     [switch]$BanditOnly,
+    [switch]$TtsOnly,
     [switch]$NoBrowser
 )
 
@@ -28,8 +29,6 @@ function Update-ExecutablePath {
         "$env:LOCALAPPDATA\Microsoft\WinGet\Links"
         "$env:ProgramFiles\WinGet\Links"
         "$env:LOCALAPPDATA\Programs\Ollama"
-        "$env:ProgramFiles\eSpeak NG"
-        "$env:ProgramFiles\eSpeak-NG"
         "$env:ProgramFiles\NVIDIA Corporation\NVSMI"
     ) | Where-Object { $_ }) -join ';'
 }
@@ -130,7 +129,6 @@ function Install-Website {
     $ffmpeg = Find-OrInstall-OptionalTool 'ffmpeg.exe' 'Gyan.FFmpeg'
     $ffprobe = Find-Executable 'ffprobe.exe'
     $null = Find-OrInstall-OptionalTool 'ollama.exe' 'Ollama.Ollama'
-    $espeak = Find-OrInstall-OptionalTool 'espeak-ng.exe' 'eSpeak-NG.eSpeak-NG'
     try {
         if ($ffmpeg) {
             Invoke-Checked $ffmpeg @('-version')
@@ -142,7 +140,6 @@ function Install-Website {
             if ($LASTEXITCODE -ne 0 -or -not ($encoders -match '\blibx264\b')) { Write-Warning 'FFmpeg needs libx264 for video re-encoding.' }
         }
         if ($ffprobe) { Invoke-Checked $ffprobe @('-version') }
-        if ($espeak) { Invoke-Checked $espeak @('--version') }
     } catch {
         Write-Warning "Optional processing tool check: $_"
     }
@@ -161,6 +158,7 @@ try {
             if ($Piper) { $arguments += '--piper' }
             if ($SkipBandit) { $arguments += '--skip-bandit' }
             if ($BanditOnly) { $arguments += '--bandit-only' }
+            if ($TtsOnly) { $arguments += '--tts-only' }
             Invoke-Checked $venv $arguments
         }
         'Start' {

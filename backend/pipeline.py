@@ -9,10 +9,11 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import shutil
 import time
 
-from . import media
+from . import media, speech_context
 from .ai import AIError, OllamaClient, Transcriber, VietnameseTTS
 
 
@@ -23,7 +24,7 @@ ASR_OVERLAP = 2
 DIARIZATION_WINDOW = 480
 DIARIZATION_OVERLAP = 20
 TRANSLATION_BATCH_SIZE = 24
-MAX_SYNC_TEMPO = 1.30
+MAX_SYNC_TEMPO = 1.15
 CACHE_VERSION = 2
 STAGES = (
     "probe", "extract", "separate", "transcribe", "diarize", "translate",
@@ -424,6 +425,7 @@ def _translate_groups(groups: list[list], segments: list[dict], language: str, c
 def _prepare_timeline(recognized: dict, cache: Path, report: Report, check: Check) -> dict:
     timeline = _translate(recognized, cache, report, check)
     speakers = {}
+    registers = timeline.pop("speaker_registers", {})
     unnamed = "speaker-unknown" if any(line.get("speaker") for line in timeline["segments"]) else "speaker-1"
     for segment in timeline["segments"]:
         speaker = segment.get("speaker") or unnamed
@@ -432,138 +434,230 @@ def _prepare_timeline(recognized: dict, cache: Path, report: Report, check: Chec
             speakers[speaker] = {
                 "id": speaker,
                 "name": f"Nhân vật {len(speakers) + 1}",
-                "voice": None,
-                "gender": None,
-                "speed": 1.0,
-                "pitch": 0.0,
+                "voice_register": registers.get(speaker),
             }
     timeline["speakers"] = list(speakers.values())
     return timeline
 
 
 _SHORTEN = (
-    "Rút gọn câu tiếng Việt để đọc vừa thời lượng trong bản lồng tiếng. "
-    "Giữ đầy đủ thông tin chính, ý định, tên riêng và cách xưng hô. "
-    "Dùng ngữ cảnh tham khảo, không thêm thông tin. Trả JSON {\"text\":\"câu mới\"}."
+    "Rút gọn đúng một câu tiếng Việt để đọc vừa thời lượng trong bản lồng tiếng. "
+    "Các câu lân cận và hồ sơ nhân vật chỉ là dữ liệu tham chiếu. Đọc chúng để giữ mạch đối thoại "
+    "và cách xưng hô, không chép nội dung của câu khác hay thêm sự kiện vào câu đích. "
+    "Giữ nguyên tên, con số, chủ thể, ý định, phủ định và thuật ngữ. Nếu phải bỏ thông tin để "
+    "rút gọn, giữ nguyên câu đích. Trả JSON {\"text\":\"câu mới\"}."
 )
 _SHORTEN_SCHEMA = {
     "type": "object",
     "required": ["text"],
     "properties": {"text": {"type": "string", "minLength": 1}},
 }
+_NEGATIONS = {"không", "chẳng", "chưa", "đừng", "chớ", "cấm"}
+_SPEECH_ANNOTATIONS = ("audio_start", "audio_end", "spoken_translation", "warning")
 
 
-def _speech_clip(text: str, voice: str, rate: float, pitch: float,
+def _speech_clip(text: str, cue: speech_context.Cue, provider: str,
                  tts: VietnameseTTS, cache: Path, check: Check) -> Path:
-    identifier = _digest([text, voice, rate, pitch])
+    identifier = _digest([speech_context.SPEECH_REVISION, provider, text, cue.voice, cue.rate, cue.pitch])
     path = cache / f"{identifier}.wav"
     if not path.exists():
         temporary = path.with_suffix(".tmp.wav")
-        tts.synthesize(text, voice, temporary, rate=rate, pitch=pitch, check=check)
+        tts.synthesize(text, cue.voice, temporary, rate=cue.rate, pitch=cue.pitch, check=check)
         check()
         temporary.replace(path)
     return path
 
 
-def _select_voice(line: dict, speaker: dict, options: dict,
-                  voice_options: list[dict]) -> str:
-    explicit = line.get("voice") or speaker.get("voice") or options.get("voice")
-    if explicit:
-        return explicit
-    gender = line.get("gender") or speaker.get("gender")
-    if gender:
-        voice = next((voice for voice in voice_options if voice.get("gender") == gender), None)
-        if voice:
-            return voice["id"]
-    return voice_options[0]["id"]
+def _speech_voices(timeline: dict) -> tuple[VietnameseTTS, dict[str, str], dict[str, str]]:
+    from .speakers import select_automatic_voices
+
+    tts = VietnameseTTS()
+    if not any(line["translation"].strip() for line in timeline["segments"]):
+        return tts, {}, {}
+    available = [voice for voice in tts.voices() if voice.get("available") and voice.get("automatic")]
+    if not available:
+        raise AIError(
+            "Chưa cài giọng tiếng Việt neural dùng cho lồng tiếng tự động. "
+            "Chạy download_models.bat để tải VieNeu-TTS hoặc giọng VAIS chất lượng trung bình."
+        )
+    assignments = select_automatic_voices(timeline, available)
+    assignments.setdefault("speaker-1", available[0]["id"])
+    return tts, assignments, {voice: tts.cache_key(voice) for voice in set(assignments.values())}
 
 
-def _render_clips(timeline: dict, cache: Path, options: dict, report: Report, check: Check,
-                  total_duration: float) -> list[dict]:
+def _speech_cues(lines: list[dict], speakers: dict[str, dict],
+                 voices: dict[str, str]) -> Iterable[speech_context.Cue]:
+    from .speakers import speaker_id, speech_controls
+
+    for index, line in enumerate(lines):
+        for field in _SPEECH_ANNOTATIONS:
+            line.pop(field, None)
+        text = line["translation"].strip()
+        if not text:
+            continue
+        if line["start"] >= line["end"]:
+            line["warning"] = "Khoảng thời gian của câu thoại không hợp lệ."
+            continue
+        identity = speaker_id(line)
+        rate, pitch = speech_controls(line, speakers.get(identity, {}))
+        yield speech_context.Cue(index, identity, line["start"], line["end"], text,
+                                 voices.get(identity, voices["speaker-1"]), rate, pitch)
+
+
+def _group_readings(cues: list[speech_context.Cue], providers: dict[str, str],
+                    tts: VietnameseTTS, cache: Path, check: Check) -> Iterable[tuple[Path, float]]:
+    first = cues[0]
+    if len(cues) > 1:
+        try:
+            combined = _speech_clip(speech_context.reading_text(cues), first, providers[first.voice], tts, cache, check)
+        except AIError:
+            # Some engines decline longer text even when each cue is valid.
+            combined = None
+        if combined is not None:
+            key = _digest([combined.stem, [cue.text for cue in cues], [(cue.start, cue.end) for cue in cues]])
+            slices = [cache / f"group-{key}-{index}.wav" for index in range(len(cues))]
+            if durations := speech_context.split_reading(combined, cues, slices, check):
+                yield from zip(slices, durations, strict=True)
+                return
+    for cue in cues:
+        path = _speech_clip(cue.text, cue, providers[cue.voice], tts, cache, check)
+        yield path, media.duration(path)
+
+
+def _safe_shortening(text: str, revised: str, context: dict) -> bool:
+    if not 0 < len(revised) < len(text):
+        return False
+    if re.findall(r"\d+(?:[.,]\d+)*", text) != re.findall(r"\d+(?:[.,]\d+)*", revised):
+        return False
+    before, after = text.casefold(), revised.casefold()
+    negative_before = [word for word in re.findall(r"\w+", before) if word in _NEGATIONS]
+    negative_after = [word for word in re.findall(r"\w+", after) if word in _NEGATIONS]
+    if negative_before != negative_after:
+        return False
+    characters = context.get("characters")
+    for character in characters if isinstance(characters, list) else []:
+        name = character.get("name") if isinstance(character, dict) else None
+        if isinstance(name, str) and name.strip():
+            pattern = rf"(?<!\w){re.escape(name.casefold())}(?!\w)"
+            if re.search(pattern, before) and not re.search(pattern, after):
+                return False
+    return True
+
+
+def _shortened_text(cue: speech_context.Cue, lines: list[dict], context: dict,
+                    client: OllamaClient, cache: Path, check: Check) -> str | None:
+    source = lines[cue.index]
+    if source.get("translation_edited"):
+        return None
+    nearby = []
+    for line in lines[max(0, cue.index - 2):cue.index + 3]:
+        if line is not source:
+            nearby.append({"speaker": line.get("speaker"), "text": line["translation"][:280]})
+    payload = {
+        "text": cue.text, "original": source["text"], "speaker": cue.speaker,
+        "seconds": round(cue.end - cue.start, 3), "nearby": nearby, "context": context,
+    }
+    key = _digest([speech_context.SPEECH_REVISION, client.model, payload])
+    checkpoint = cache / f"short-{key}.json"
+    if checkpoint.is_file():
+        data = read_json(checkpoint)
+    else:
+        data = _ask_json(client, _SHORTEN, payload, check, _SHORTEN_SCHEMA)
+        write_json(checkpoint, data)
+    candidate = data.get("text")
+    if isinstance(candidate, str) and _safe_shortening(cue.text, candidate.strip(), context):
+        return candidate.strip()
+    return None
+
+
+def _fit_reading(cue: speech_context.Cue, path: Path, seconds: float,
+                 cache: Path, check: Check) -> tuple[Path, float]:
+    slot = cue.end - cue.start
+    # The cap includes the selected speaking rate and avoids abrupt changes in delivery.
+    tempo_limit = max(1.0, min(MAX_SYNC_TEMPO, MAX_SYNC_TEMPO / cue.rate))
+    tempo = min(tempo_limit, max(1.0, seconds / slot))
+    if tempo < 1.015:
+        tempo = 1.0
+    key = _digest([media.speech_timing_identity(), path.stem, round(tempo, 6)])
+    timed = cache / f"timed-{key}.wav"
+    if timed.is_file():
+        return timed, media.duration(timed)
+    seconds = media.transform_speech(path, timed, tempo=tempo, check=check)
+    return timed, seconds
+
+
+def _render_clips(timeline: dict, cache: Path, report: Report, check: Check, total_duration: float,
+                  tts: VietnameseTTS, voices: dict[str, str], providers: dict[str, str]) -> list[dict]:
     lines = sorted(timeline["segments"], key=lambda line: (line["start"], line["end"]))
-    if not lines:
-        return []
-    client = OllamaClient() if timeline["language"] not in {"vi", "vie"} else None
+    starts = [line["start"] for line in lines]
+    speakers = {speaker["id"]: speaker for speaker in timeline.get("speakers", [])}
     try:
-        return _synthesize(lines, timeline, cache, options, report, check, total_duration, client)
+        client = OllamaClient() if voices and timeline["language"] not in {"vi", "vie"} else None
+    except AIError:
+        client = None
+    adaptation_available = client is not None
+    context = timeline.get("context") or {}
+    clips = []
+    occupied_until = 0.0
+    try:
+        for cues in speech_context.groups(_speech_cues(lines, speakers, voices)):
+            check()
+            readings = _group_readings(cues, providers, tts, cache, check)
+            for cue, (path, seconds) in zip(cues, readings, strict=True):
+                check()
+                line = lines[cue.index]
+                if seconds > (cue.end - cue.start) * 1.08 and adaptation_available:
+                    try:
+                        shortened = _shortened_text(cue, lines, context, client, cache, check)
+                    except AIError:
+                        shortened = None
+                        adaptation_available = False
+                    if shortened:
+                        candidate = _speech_clip(shortened, cue, providers[cue.voice], tts, cache, check)
+                        candidate_seconds = media.duration(candidate)
+                        if candidate_seconds + 0.03 < seconds:
+                            path, seconds = candidate, candidate_seconds
+                            line["spoken_translation"] = shortened
+
+                path, seconds = _fit_reading(cue, path, seconds, cache, check)
+                placement = cue.start
+                excess = placement + seconds - total_duration
+                if 0 < excess <= 0.18 and placement - excess >= occupied_until:
+                    placement -= excess
+                    line["audio_start"] = placement
+                audio_end = placement + seconds
+                occupied_until = max(occupied_until, audio_end)
+                next_index = bisect_left(starts, cue.end - 0.001, lo=cue.index + 1)
+                limit = min(total_duration, starts[next_index] if next_index < len(starts) else total_duration)
+                if audio_end > total_duration + 1 / media.RATE:
+                    line["warning"] = "Giọng đọc vượt cuối video. Chỉnh nội dung hoặc thời gian câu thoại rồi xuất lại."
+                elif audio_end > cue.end + 0.04:
+                    line["warning"] = "Giọng đọc vượt quá khoảng thoại gốc."
+                    if audio_end > limit + 0.04:
+                        line["warning"] = "Giọng đọc quá dài, có thể chồng với câu sau hoặc vượt cuối video."
+                line["audio_end"] = min(audio_end, total_duration)
+                clips.append({"path": path, "start": placement, "duration": seconds, "prepared": True})
+                report("synthesize", 0.70 + 0.16 * (cue.index + 1) / len(lines),
+                       f"Đã tạo giọng {cue.index + 1}/{len(lines)}", cue.end)
     finally:
         if client is not None:
             client.close()
-
-
-def _synthesize(lines: list[dict], timeline: dict, cache: Path, options: dict, report: Report,
-                check: Check, total_duration: float, client: OllamaClient | None) -> list[dict]:
-    starts = [line["start"] for line in lines]
-    speakers = {speaker["id"]: speaker for speaker in timeline.get("speakers", [])}
-    tts = VietnameseTTS()
-    available = [voice for voice in tts.voices() if voice.get("available", True)]
-    if not available:
-        raise AIError("Chưa có giọng tiếng Việt khả dụng. Hãy chạy download_models.bat.")
-    clips = []
-    for index, line in enumerate(lines):
-        check()
-        line.pop("warning", None)
-        line.pop("spoken_translation", None)
-        line.pop("audio_end", None)
-        text = line.get("translation", "").strip()
-        if not text:
-            continue
-        speaker = speakers.get(line.get("speaker"), {})
-        voice = _select_voice(line, speaker, options, available)
-        rate = float(line["rate"] if line.get("rate") is not None
-                     else speaker.get("speed", speaker.get("rate", 1.0)) or 1.0)
-        pitch = float(line["pitch"] if line.get("pitch") is not None
-                      else speaker.get("pitch") or 0.0)
-        slot = line["end"] - line["start"]
-        configured_rate_limit = max(1.0, min(MAX_SYNC_TEMPO, MAX_SYNC_TEMPO / rate))
-        path = _speech_clip(text, voice, rate, pitch, tts, cache, check)
-        seconds = media.duration(path)
-        if seconds > slot * 1.08 and client is not None:
-            short_key = _digest([text, round(slot, 3), timeline.get("context", {}), voice, rate])
-            shortened_file = cache / f"short-{short_key}.json"
-            if shortened_file.exists():
-                shortened = read_json(shortened_file).get("text", "")
-            else:
-                try:
-                    shorter = _ask_json(client, _SHORTEN, {
-                        "text": text, "original": line["text"], "seconds": slot,
-                        "context": timeline.get("context", {}),
-                    }, check, _SHORTEN_SCHEMA)
-                    shortened = shorter.get("text", "")
-                    write_json(shortened_file, shorter)
-                except AIError:
-                    shortened = ""
-                    client = None
-            if isinstance(shortened, str) and 0 < len(shortened.strip()) < len(text):
-                candidate = _speech_clip(shortened.strip(), voice, rate, pitch, tts, cache, check)
-                candidate_duration = media.duration(candidate)
-                if candidate_duration < seconds:
-                    path, seconds = candidate, candidate_duration
-                    line["spoken_translation"] = shortened.strip()
-
-        tempo = min(configured_rate_limit, max(1.0, seconds / slot))
-        audio_end = line["start"] + seconds / tempo
-        first_non_overlapping = bisect_left(starts, line["end"] - 0.001, lo=index + 1)
-        limit = min(
-            total_duration, starts[first_non_overlapping]
-            if first_non_overlapping < len(starts) else total_duration,
-        )
-        if audio_end > line["end"] + 0.04:
-            warning = "Giọng đọc vượt quá khoảng thoại gốc."
-            if audio_end > limit + 0.04:
-                warning = "Giọng đọc quá dài, có thể chồng với câu sau hoặc vượt cuối video."
-            line["warning"] = warning
-        line["audio_end"] = min(audio_end, total_duration)
-        clips.append({"path": path, "start": line["start"], "tempo": tempo, "pitch": 0})
-        report("synthesize", 0.70 + 0.16 * (index + 1) / len(lines),
-               f"Đã tạo giọng {index + 1}/{len(lines)}", line["end"])
     return clips
 
 
-def _render_signature(timeline: dict, options: dict) -> str:
+def _render_signature(timeline: dict, options: dict, voices: dict | None = None,
+                      providers: dict | None = None) -> str:
     fields = ("id", "start", "end", "text", "translation", "speaker", "voice", "gender", "rate", "pitch")
     inputs = [{key: segment.get(key) for key in fields} for segment in timeline["segments"]]
-    return _digest([inputs, timeline.get("speakers"), options.get("voice")])
+    if voices is None:
+        # Older jobs may have completed synthesis before the contextual renderer was installed.
+        return _digest([inputs, timeline.get("speakers"), options.get("voice")])
+    return _digest([
+        speech_context.SPEECH_REVISION, media.speech_timing_identity(), MAX_SYNC_TEMPO,
+        inputs, timeline.get("speakers"),
+        [bool(line.get("translation_edited")) for line in timeline["segments"]],
+        timeline.get("context"), voices, providers,
+    ])
 
 
 @dataclass
@@ -681,35 +775,60 @@ def _transcribe_audio(files: JobFiles, report: Report, check: Check) -> StageRes
 
 
 def _identify_speakers(files: JobFiles, report: Report, check: Check) -> StageResult:
+    from .speakers import PROFILE_VERSION, identify_speakers, speaker_embedding_available
+    from .system import local_pyannote_available
+
     report("diarize", 0.50, "Đang phân biệt người nói", 0.0)
-    checkpoint = files.speech_cache / "diarized.json"
+    checkpoint = files.speech_cache / f"diarized-v{PROFILE_VERSION}.json"
     if checkpoint.is_file():
         result = read_json(checkpoint)
     else:
         result = read_json(files.speech_cache / "recognized.json")
         device = files.options.get("device")
         if result["segments"]:
-            transcriber = Transcriber(device=device if device in {"cpu", "cuda"} else None)
-            window_audio = files.speech_cache / "diarize-window.wav"
-            try:
-                result["diarization_unmatched"] = _diarize_windows(
-                    transcriber, files.stems["dialogue"], window_audio, files.speech_cache,
-                    result["segments"], files.duration, report, check,
-                )
-            finally:
-                window_audio.unlink(missing_ok=True)
-                transcriber.close()
+            neural_embeddings = speaker_embedding_available()
+            if local_pyannote_available():
+                transcriber = Transcriber(device=device if device in {"cpu", "cuda"} else None)
+                window_audio = files.speech_cache / "diarize-window.wav"
+                try:
+                    result["diarization_unmatched"] = _diarize_windows(
+                        transcriber, files.stems["dialogue"], window_audio, files.speech_cache,
+                        result["segments"], files.duration, report, check,
+                    )
+                    neural_embeddings = False
+                except AIError:
+                    if not neural_embeddings:
+                        raise
+                    report("diarize", 0.51, "Community-1 chưa chạy được. Đang dùng WeSpeaker cục bộ.", 0.0)
+                finally:
+                    window_audio.unlink(missing_ok=True)
+                    transcriber.close()
+            elif not neural_embeddings:
+                raise AIError("Chưa có mô hình tự động phân biệt người nói. Hãy chạy download_models.bat.")
+
+            advance = _stage_progress(report, check, "diarize", 0.51, 0.52, files.duration,
+                                      "Đang phân tích giọng người nói")
+            result["speaker_registers"] = identify_speakers(
+                files.stems["dialogue"], result["segments"], use_embeddings=neural_embeddings,
+                progress=advance if neural_embeddings else lambda _seconds: check(),
+            )
+            check()
         write_json(checkpoint, result)
     report("diarize", 0.52, "Đã chuẩn bị nhãn người nói", files.duration)
     return StageResult(result={"diarization_unmatched": result.get("diarization_unmatched", 0)})
 
 
 def _translate_audio(files: JobFiles, report: Report, check: Check) -> StageResult:
+    from .speakers import PROFILE_VERSION
+
     report("translate", 0.52, "Đang chuẩn bị bản dịch", files.duration)
     timeline = files.timeline() if files.timeline_path.is_file() else {}
     if timeline.get("_source_key") != files.timeline_key:
-        name = "diarized.json" if files.options.get("diarize") else "recognized.json"
-        recognized = read_json(files.speech_cache / name)
+        checkpoint = files.speech_cache / "recognized.json"
+        if files.options.get("diarize"):
+            current = files.speech_cache / f"diarized-v{PROFILE_VERSION}.json"
+            checkpoint = current if current.is_file() else files.speech_cache / "diarized.json"
+        recognized = read_json(checkpoint)
         timeline = _prepare_timeline(recognized, files.speech_cache, report, check)
         timeline.update({"duration": files.duration, "_source_key": files.timeline_key})
         check()
@@ -723,28 +842,48 @@ def _translate_audio(files: JobFiles, report: Report, check: Check) -> StageResu
 
 def _synthesize_audio(files: JobFiles, report: Report, check: Check) -> StageResult:
     timeline = files.timeline()
-    signature = _render_signature(timeline, files.options)
+    tts, voices, providers = _speech_voices(timeline)
+    signature = _render_signature(timeline, files.options, voices, providers)
+    timeline["_synthesized_key"] = signature
+    clips = []
     if timeline.get("_render_key") != signature or not files.translated.is_file():
         cache = files.speech_cache / "tts"
         cache.mkdir(exist_ok=True)
         checkpoint = cache / f"clips-{signature}.json"
-        if not checkpoint.is_file():
+        if checkpoint.is_file():
+            result = read_json(checkpoint)
+            clips = result["clips"]
+            annotations = result["annotations"]
+            for line in timeline["segments"]:
+                for field in _SPEECH_ANNOTATIONS:
+                    line.pop(field, None)
+                line.update(annotations.get(str(line["id"]), {}))
+        else:
             report("synthesize", 0.70, "Đang tạo lời thoại tiếng Việt", 0.0)
-            clips = _render_clips(timeline, cache, files.options, report, check, files.duration)
-            relative_clips = [{**clip, "path": clip["path"].name} for clip in clips]
+            rendered = _render_clips(timeline, cache, report, check, files.duration, tts, voices, providers)
+            clips = [{**clip, "path": clip["path"].name} for clip in rendered]
             check()
-            write_json(files.timeline_path, timeline)
-            write_json(checkpoint, relative_clips)
+            annotations = {
+                str(line["id"]): {field: line[field] for field in _SPEECH_ANNOTATIONS if field in line}
+                for line in timeline["segments"]
+            }
+            write_json(checkpoint, {"clips": clips, "annotations": annotations})
+    write_json(files.timeline_path, timeline)
+    if any(clip["start"] + clip["duration"] > files.duration + 1 / media.RATE for clip in clips):
+        message = "Có lời thoại vượt cuối video. Chỉnh các câu đã đánh dấu trước khi xuất."
+        report("synthesize", 0.86, message, files.duration)
+        return StageResult(state="review", message=message)
     report("synthesize", 0.86, "Đã chuẩn bị giọng đọc tiếng Việt", files.duration)
     return StageResult()
 
 
 def _synchronize_audio(files: JobFiles, report: Report, check: Check) -> StageResult:
     timeline = files.timeline()
-    signature = _render_signature(timeline, files.options)
+    signature = timeline.get("_synthesized_key") or _render_signature(timeline, files.options)
     if timeline.get("_render_key") != signature or not files.translated.is_file():
         cache = files.speech_cache / "tts"
-        clips = read_json(cache / f"clips-{signature}.json")
+        result = read_json(cache / f"clips-{signature}.json")
+        clips = result["clips"] if isinstance(result, dict) else result
         clips = [{**clip, "path": cache / clip["path"]} for clip in clips]
         message = "Đang đặt lời thoại lên dòng thời gian"
         report("synchronize", 0.86, message, 0.0)

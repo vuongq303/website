@@ -36,7 +36,7 @@ MYSQL_USER=video_app
 MYSQL_PASSWORD="doi-mat-khau-nay"
 ```
 
-Chạy `install.bat` để tạo `.venv`, cài bộ thư viện đã cố định phiên bản và kiểm tra các công cụ. Có thể cài FFmpeg, FFprobe, Ollama và eSpeak NG bằng bộ cài chính thức rồi thêm vào `PATH`. [WinGet](https://learn.microsoft.com/windows/package-manager/winget/) · [FFmpeg](https://ffmpeg.org/download.html#build-windows) · [Ollama](https://ollama.com/download/windows) · [eSpeak NG](https://github.com/espeak-ng/espeak-ng/releases)
+Chạy `install.bat` để tạo `.venv`, cài bộ thư viện đã cố định phiên bản và kiểm tra các công cụ. Có thể cài FFmpeg, FFprobe và Ollama bằng bộ cài chính thức rồi thêm vào `PATH`. Giọng neural tiếng Việt chạy cục bộ qua ONNX. [WinGet](https://learn.microsoft.com/windows/package-manager/winget/) · [FFmpeg](https://ffmpeg.org/download.html#build-windows) · [Ollama](https://ollama.com/download/windows)
 
 ```powershell
 .\install.bat
@@ -47,6 +47,8 @@ Chạy `install.bat` để tạo `.venv`, cài bộ thư viện đã cố địn
 `start.bat` mở `http://127.0.0.1:8000` sau khi xác nhận Uvicorn đã phản hồi. Worker bắt đầu khi kết nối MySQL, schema, thư mục lưu trữ, FFmpeg và FFprobe đã qua kiểm tra. Khi các điều kiện này chưa đủ, trang `/system` hiển thị nguyên nhân và cách xử lý.
 
 `download_models.bat` chuẩn bị mô hình AI, tải checkpoint BandIt v2 chính thức `checkpoint-multi.ckpt` và đối chiếu MD5 đã ghim. Dùng `download_models.bat -BanditOnly` để chỉ cài BandIt. Người đã đăng nhập có thể bấm **Cài đặt BandIt** tại `/system`, theo dõi tiến trình và bấm thử lại để dùng phần đã tải. VietDub đánh dấu BandIt sẵn sàng sau khi tách được ba đường của mẫu âm thanh kiểm tra. Với video đã có đường thoại, nhạc và hiệu ứng riêng, dùng `download_models.bat -SkipBandit`. [Mô hình, giấy phép và kiểm tra toàn vẹn](docs/models.md)
+
+Để cập nhật nhóm mô hình giọng đọc và nhận diện người nói, chạy `download_models.bat -TtsOnly`. VietDub ưu tiên VieNeu-TTS v3 Turbo 48 kHz khi đã cài đủ trọng số, sau đó chọn Piper VAIS 1000 medium nếu VieNeu chưa sẵn sàng. Hệ thống tự chọn giọng và nhịp đọc dựa trên lời thoại. [Cài giọng neural và giấy phép](docs/models.md#giọng-việt-neural)
 
 Ứng dụng kiểm tra lại nếu dịch vụ MySQL khởi động muộn. Sau khi sửa giá trị trong `.env`, dùng `stop.bat` rồi `start.bat` để nạp cấu hình mới.
 
@@ -69,7 +71,7 @@ Giữ `VIDEO_WORKER_SLOTS=1` cho máy đơn. Mỗi tiến trình worker chạy m
 
 1. Tải video MP4, MKV, AVI, MOV hoặc WEBM. Khi mất kết nối, mở lại tác vụ và chọn đúng tệp để tiếp tục upload. API kiểm tra định dạng thực tế, hạn mức tài khoản và quyền sở hữu.
 2. Kiểm tra các đường âm thanh do FFprobe phát hiện. Có thể chỉ định các đường riêng khi tệp nguồn có sẵn, hoặc chọn BandIt cho âm thanh đã trộn. Đặt ngôn ngữ nguồn hoặc để tự động nhận diện.
-3. Bắt đầu xử lý. Worker nhận dạng lời thoại, tùy chọn phân biệt người nói và dịch theo lô với thông tin ngữ cảnh nhân vật. Bật bước duyệt để sửa câu, mốc thời gian, người nói, giọng và tốc độ trước khi lồng tiếng.
+3. Bắt đầu xử lý. Worker nhận dạng lời thoại, tự phân biệt người nói khi mô hình đã sẵn sàng và dịch theo lô với ngữ cảnh nhân vật. Bật bước duyệt để sửa câu và mốc thời gian trước khi lồng tiếng.
 4. Nghe riêng các đường âm thanh và chỉnh âm lượng từ 0% đến 150%. Kiểm tra các câu được đánh dấu vì vượt thời lượng. Có thể đóng trang rồi mở lại để tiếp tục theo dõi tiến độ, nhật ký và hàng đợi.
 5. Xuất MP4 hoặc MKV cùng phụ đề SRT, VTT hoặc ASS. Có thể giữ thêm âm thanh gốc và lựa chọn phụ đề rời, đường phụ đề hoặc chữ ghi trực tiếp lên khung hình. Xuất tương thích ưu tiên stream copy. Ghi chữ lên hình cần mã hóa lại video.
 

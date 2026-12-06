@@ -24,7 +24,7 @@ MODELS = {
     "separation": ("Mô hình tách âm thanh", "Tải checkpoint BandIt được hỗ trợ bằng download_models.bat hoặc chọn các đường âm thanh có sẵn."),
     "asr": ("Mô hình nhận diện lời thoại", "Chạy download_models.bat và kiểm tra WHISPER_MODEL trong .env."),
     "translation": ("Mô hình dịch", "Khởi động Ollama và chạy download_models.bat để tải mô hình cục bộ."),
-    "tts": ("Mô hình lồng tiếng", "Chạy download_models.bat để tải Piper hoặc cài eSpeak NG."),
+    "tts": ("Mô hình lồng tiếng", "Chạy download_models.bat -TtsOnly để chuẩn bị VieNeu-TTS hoặc Piper VAIS 1000 medium."),
     "diarization": ("Mô hình phân biệt người nói", "Xem README.md về PYANNOTE_MODEL và quyền tải mô hình tùy chọn."),
 }
 

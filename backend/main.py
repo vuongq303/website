@@ -28,7 +28,7 @@ from pymysql import MySQLError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
-from . import bandit_install, model_settings, uploads
+from . import bandit_install, model_settings, speakers, uploads
 from .auth import AccountExists, Auth, InvalidAccount, SESSION_COOKIE, SESSION_MAX_AGE
 from .runtime_logs import configure_log, recent_system_logs
 from .startup import StartupStatus, component, database_check_failed
@@ -99,12 +99,11 @@ class StartOptions(RenderOptions):
     review: bool = True
     device: Literal["auto", "cpu", "cuda"] = "auto"
     separation: Literal["auto", "bandit", "tracks", "none"] = "auto"
-    diarize: bool = False
+    diarize: bool = True
 
 
 class TimelineEdit(StrictModel):
     segments: list[dict] = Field(max_length=100_000)
-    speakers: list[dict] | None = Field(None, max_length=5_000)
 
 
 class VoicePreview(StrictModel):
@@ -112,6 +111,13 @@ class VoicePreview(StrictModel):
     text: str = Field(min_length=1, max_length=500)
     rate: float = Field(1, ge=0.5, le=2)
     pitch: float = Field(0, ge=-12, le=12)
+
+
+class SegmentVoicePreview(StrictModel):
+    segment_id: str | int
+    text: str = Field(min_length=1, max_length=500)
+    rate: float | None = Field(None, ge=0.5, le=2)
+    pitch: float | None = Field(None, ge=-12, le=12)
 
 
 class Credentials(StrictModel):
@@ -475,13 +481,33 @@ def get_voices(_user: CurrentUser):
 
 @app.post("/api/voices/preview", status_code=202)
 def preview_voice(body: VoicePreview, user: CurrentUser):
+    return enqueue_voice_preview(user, body.text, body.voice, body.rate, body.pitch)
+
+
+@app.post("/api/jobs/{job_id}/voices/preview", status_code=202)
+def preview_segment_voice(job_id: str, body: SegmentVoicePreview, user: CurrentUser):
+    timeline = get_timeline(job_id, user)
+    line = next((line for line in timeline["segments"] if str(line["id"]) == str(body.segment_id)), None)
+    if line is None:
+        raise HTTPException(404, "Không tìm thấy câu thoại trên dòng thời gian.")
+    identifier = speakers.speaker_id(line)
+    voice = speakers.select_automatic_voices(timeline, get_voices(user)["voices"]).get(identifier)
+    if voice is None:
+        raise HTTPException(409, "Chưa có giọng Neural TTS tiếng Việt. Hãy chạy download_models.bat.")
+    profile = next((item for item in timeline.get("speakers", []) if item.get("id") == identifier), {})
+    edits = {key: value for key, value in (("rate", body.rate), ("pitch", body.pitch)) if value is not None}
+    rate, pitch = speakers.speech_controls({**line, **edits}, profile)
+    return enqueue_voice_preview(user, body.text, voice, rate, pitch)
+
+
+def enqueue_voice_preview(user, text, voice, rate, pitch):
     require_processing()
     preview_id = uuid4().hex
     directory = WORK / "previews" / preview_id
     directory.mkdir(parents=True, exist_ok=False)
     (directory / "owner").write_text(str(user["id"]), encoding="ascii")
     try:
-        STORE.enqueue_preview(preview_id, body.text, body.voice, body.rate, body.pitch, owner_id=user["id"])
+        STORE.enqueue_preview(preview_id, text, voice, rate, pitch, owner_id=user["id"])
     except Exception as exc:
         LOGGER.warning("Could not dispatch preview: %s", type(exc).__name__)
         (directory / "owner").unlink(missing_ok=True)
@@ -758,23 +784,6 @@ def validate_timeline(segments, duration):
                 raise HTTPException(422, f"Giá trị {key} nằm ngoài khoảng hỗ trợ.")
 
 
-def validate_speakers(speakers):
-    ids = set()
-    for speaker in speakers:
-        identifier = speaker.get("id")
-        if not isinstance(identifier, str) or not 1 <= len(identifier) <= 120 or identifier in ids:
-            raise HTTPException(422, "ID nhân vật phải là chuỗi duy nhất.")
-        ids.add(identifier)
-        for key in ("name", "voice", "gender"):
-            value = speaker.get(key)
-            if value is not None and (not isinstance(value, str) or len(value) > 120):
-                raise HTTPException(422, f"Giá trị {key} của nhân vật không hợp lệ.")
-        for key, low, high in (("speed", 0.5, 2), ("pitch", -12, 12)):
-            value = speaker.get(key)
-            if value is not None and (type(value) not in (float, int) or not low <= value <= high):
-                raise HTTPException(422, f"Giá trị {key} của nhân vật nằm ngoài khoảng hỗ trợ.")
-
-
 @app.put("/api/jobs/{job_id}/timeline")
 def update_timeline(job_id: str, body: TimelineEdit, user: CurrentUser):
     uploads.validate_id(job_id, "Không tìm thấy tác vụ.")
@@ -787,10 +796,14 @@ def update_timeline(job_id: str, body: TimelineEdit, user: CurrentUser):
         if timeline is None:
             path, timeline = load_timeline(job_id)
         validate_timeline(body.segments, job["metadata"]["duration"])
+        existing = {str(segment["id"]): segment for segment in timeline["segments"]}
+        for segment in body.segments:
+            previous = existing.get(str(segment["id"]), {})
+            segment["speaker"] = previous.get("speaker")
+            segment["translation_edited"] = (
+                bool(previous.get("translation_edited")) or previous.get("translation") != segment["translation"]
+            )
         timeline["segments"] = sorted(body.segments, key=lambda segment: segment["start"])
-        if body.speakers is not None:
-            validate_speakers(body.speakers)
-            timeline["speakers"] = body.speakers
         try:
             payload = json.dumps(timeline, ensure_ascii=False, allow_nan=False)
         except ValueError as exc:
@@ -939,7 +952,7 @@ def project_context(job_id, user):
             if exc.status_code != 404:
                 raise
     return {"user": user, "job": job, "timeline": timeline,
-            "health": get_health(user), "bandit": bandit_install.status(can_install=True), **get_voices(user)}
+            "health": get_health(user), "bandit": bandit_install.status(can_install=True)}
 
 
 @app.get("/projects/{job_id}")
@@ -954,17 +967,23 @@ def project_status_fragment(job_id: str, request: Request):
 
 
 ProjectSection = Literal["timeline", "speakers", "voices", "audio", "preview"]
+LEGACY_SPEAKER_SECTIONS = {"speakers", "voices"}
 
 
 @app.get("/projects/{job_id}/workspace")
 def project_workspace(job_id: str, request: Request, section: ProjectSection | None = None):
+    if section in LEGACY_SPEAKER_SECTIONS:
+        section = "timeline"
     return html(request, "fragments/project_workspace.html", section=section,
                 **project_context(job_id, page_user(request)))
 
 
 @app.get("/projects/{job_id}/{section}")
 def project_section(job_id: str, section: ProjectSection, request: Request):
-    return html(request, "project.html", section=section, **project_context(job_id, page_user(request)))
+    context = project_context(job_id, page_user(request))
+    if section in LEGACY_SPEAKER_SECTIONS:
+        return RedirectResponse(f"/projects/{job_id}/timeline", status_code=307)
+    return html(request, "project.html", section=section, **context)
 
 
 @app.get("/settings")
@@ -997,8 +1016,8 @@ def render_system(request, user, *, status_code=200):
         "separation": "Cài BandIt v2 ở mục bên dưới, hoặc dùng các đường âm thanh có sẵn trong video.",
         "asr": asr_hint,
         "translation": "Khởi động Ollama rồi chạy download_models.bat để tải mô hình dịch.",
-        "tts": "Cài eSpeak NG hoặc tải giọng Piper bằng download_models.bat.",
-        "diarization": "Tải Community-1 nếu cần phân biệt người nói.",
+        "tts": "Chạy download_models.bat để tải giọng Neural TTS tiếng Việt.",
+        "diarization": "Chạy download_models.bat để tải mô hình tự động phân biệt người nói.",
     }
     components = {
         "web": component("ready", "FastAPI đang trả lời yêu cầu."),

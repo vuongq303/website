@@ -68,8 +68,7 @@
               {{ tracks_select('dialogue_stream','Lời thoại gốc',tracks,opts.dialogue_stream,not draft) }}
               {{ tracks_select('music_stream','Nhạc nền',tracks,opts.music_stream,not draft) }}
               {{ tracks_select('effects_stream','Hiệu ứng và môi trường',tracks,opts.effects_stream,not draft) }}
-              <label class="checkbox-row"><input type="checkbox" name="diarize"{% if opts.diarize %} checked{% endif %}{% if not draft or not health.diarization %} disabled{% endif %}><span>Tự động phân biệt người nói</span></label>
-              {% if not health.diarization %}<p class="field-note">Cần cài mô hình phân biệt người nói để bật tùy chọn này.</p>{% endif %}
+              <label class="checkbox-row"><input type="checkbox" name="diarize"{% if opts.diarize is not sameas false %} checked{% endif %}{% if not draft %} disabled{% endif %}><span>Tự động phân biệt người nói</span></label>
             </div>
           </details>
         </div>
@@ -105,8 +104,8 @@
   {% endif %}
   {% if editable and timeline %}
     {% include 'fragments/timeline.html' %}
-  {% elif section in ('timeline','speakers','voices') %}
-    <div class="card timeline-card"><p class="empty-message">Lời thoại, nhân vật và giọng đọc sẽ xuất hiện sau khi có bản dịch.</p></div>
+  {% elif section == 'timeline' %}
+    <div class="card timeline-card"><p class="empty-message">Lời thoại và bản dịch sẽ xuất hiện sau khi có bản dịch.</p></div>
   {% endif %}
   {% if editable %}
     <section class="card export-card">
