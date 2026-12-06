@@ -1,0 +1,7 @@
+# Install matching CPU/CUDA torch wheels from PyTorch before using this file.
+torch==2.8.0
+torchaudio==2.8.0
+pytorch-lightning==2.5.6
+librosa==0.11.0
+PyYAML>=6,<7
+numpy>=1.26,<2.3

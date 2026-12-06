@@ -1,0 +1,2 @@
+# pyannote 4.0.3 pins a compatible torch/torchaudio/TorchCodec combination.
+pyannote.audio==4.0.3

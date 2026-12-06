@@ -1,0 +1,756 @@
+"""Streaming media operations and the BandIt v2 inference adapter."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unicodedata
+from pathlib import Path
+from typing import Callable, Iterable
+
+Check = Callable[[], None]
+Progress = Callable[[float], None]
+
+RATE = 48000
+CHANNELS = 2
+STEMS = ("dialogue", "music", "effects")
+_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,wav,mp3"
+_ROOT = Path(__file__).resolve().parents[1]
+_CREATE_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class MediaError(RuntimeError):
+    """FFmpeg or the separator could not process the source."""
+
+
+def _ffmpeg_input(path: Path) -> list[str]:
+    return ["-protocol_whitelist", "file,pipe", "-format_whitelist", _FORMATS, "-i", str(path.resolve())]
+
+
+def _working(path: Path) -> Path:
+    return path.with_name(f"{path.stem}.working{path.suffix}")
+
+
+def _run(
+    command: list[str],
+    check: Check | None = None,
+    progress: Progress | None = None,
+    cwd: Path | None = None,
+) -> None:
+    if check:
+        check()
+    messages: queue.Queue[str | None] = queue.Queue(maxsize=256)
+    diagnostics: list[str] = []
+    try:
+        proc = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+            cwd=cwd, creationflags=_CREATE_FLAGS,
+        )
+    except OSError as exc:
+        raise MediaError(f"Không thể khởi động {Path(command[0]).name}: {exc}") from exc
+
+    finished = threading.Event()
+
+    def read_output() -> None:
+        assert proc.stdout is not None
+        with proc.stdout:
+            for line in proc.stdout:
+                while not finished.is_set():
+                    try:
+                        messages.put(line.strip(), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+        while not finished.is_set():
+            try:
+                messages.put(None, timeout=0.1)
+                break
+            except queue.Full:
+                continue
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    try:
+        while True:
+            if check:
+                check()
+            try:
+                line = messages.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if line is None:
+                break
+            if line.startswith("out_time_us="):
+                try:
+                    seconds = max(0.0, int(line.partition("=")[2]) / 1_000_000)
+                except ValueError:
+                    continue
+                if progress:
+                    progress(seconds)
+            elif not line.startswith(("frame=", "fps=", "stream_", "bitrate=", "total_size=",
+                                      "out_time_ms=", "out_time=", "dup_frames=", "drop_frames=",
+                                      "speed=", "progress=")) and line:
+                diagnostics.append(line)
+                del diagnostics[:-25]
+        if proc.wait() != 0:
+            detail = "\n".join(diagnostics)[-4500:] or f"mã thoát {proc.returncode}"
+            raise MediaError(f"{Path(command[0]).name}: {detail}")
+    finally:
+        finished.set()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        reader.join(timeout=1)
+
+
+def _ffmpeg(
+    args: list[str],
+    check: Check | None = None,
+    progress: Progress | None = None,
+    cwd: Path | None = None,
+) -> None:
+    ffmpeg = os.getenv("FFMPEG_PATH", "ffmpeg")
+    _run(
+        [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "warning", "-y",
+         "-progress", "pipe:1", "-nostats", *args],
+        check, progress, cwd,
+    )
+
+
+def _probe(path: Path) -> dict:
+    ffprobe = os.getenv("FFPROBE_PATH", "ffprobe")
+    try:
+        result = subprocess.run(
+            [ffprobe, "-v", "error", "-show_streams", "-show_format",
+             "-of", "json", *_ffmpeg_input(path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=60, creationflags=_CREATE_FLAGS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise MediaError(f"Không thể chạy FFprobe: {exc}") from exc
+    if result.returncode:
+        raise MediaError(f"FFprobe không thể đọc tệp: {result.stderr.strip()[-2000:]}")
+    return json.loads(result.stdout)
+
+
+def _time(value: str | float | None) -> float:
+    if value is None:
+        return 0.0
+    try:
+        seconds = 0.0
+        for part in str(value).split(":"):
+            seconds = seconds * 60 + float(part)
+        return max(0.0, seconds) if math.isfinite(seconds) else 0.0
+    except ValueError:
+        return 0.0
+
+
+def _stream_length(stream: dict, container: dict) -> float:
+    tags = {key.lower(): value for key, value in stream.get("tags", {}).items()}
+    return (_time(stream.get("duration")) or _time(tags.get("duration"))
+            or _time(container.get("duration")))
+
+
+def _track_role(title: str, disposition: dict) -> str | None:
+    normalized = unicodedata.normalize("NFKD", title.casefold()).replace("đ", "d")
+    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    normalized = " ".join(re.findall(r"[a-z0-9]+", normalized))
+    if any(disposition.get(flag) for flag in ("comment", "visual_impaired", "hearing_impaired")):
+        return None
+    if re.search(r"\b(?:music and effects|m e|background mix|original mix|full mix)\b", normalized):
+        return None
+    aliases = {
+        "dialogue": r"dialog(?:ue)?|speech|voices?|vocals?|dx|loi thoai(?: goc)?|giong noi",
+        "music": r"music(?: only)?|score|soundtrack|mx|nhac(?: nen)?",
+        "effects": r"effects?(?: only)?|sfx|fx|ambience|ambience only|hieu ung|am thanh moi truong",
+    }
+    for role, pattern in aliases.items():
+        if re.fullmatch(fr"(?:{pattern})(?: (?:stem|only|track))?", normalized):
+            return role
+    return None
+
+
+def probe(path: Path) -> dict:
+    data = _probe(Path(path))
+    streams = data.get("streams", [])
+    container = data.get("format", {})
+    video = next((
+        item for item in streams
+        if item.get("codec_type") == "video" and not item.get("disposition", {}).get("attached_pic")
+    ), None)
+    if not video:
+        raise MediaError("Tệp không có đường hình ảnh video.")
+    tracks = []
+    for stream in streams:
+        if stream.get("codec_type") != "audio":
+            continue
+        tags = {key.lower(): value for key, value in stream.get("tags", {}).items()}
+        title = tags.get("title", tags.get("handler_name", ""))
+        disposition = stream.get("disposition", {})
+        tracks.append({
+            "index": stream["index"],
+            "language": tags.get("language", "und"),
+            "title": title,
+            "channels": stream.get("channels"),
+            "codec": stream.get("codec_name"),
+            "role": _track_role(title, disposition),
+            "default": bool(disposition.get("default")),
+            "commentary": bool(disposition.get("comment") or disposition.get("visual_impaired")),
+        })
+    frame_rate = video.get("avg_frame_rate", "0/0")
+    if frame_rate == "0/0":
+        frame_rate = video.get("r_frame_rate", "0/0")
+    numerator, _, denominator = frame_rate.partition("/")
+    fps = _time(numerator) / (_time(denominator) or 1)
+    length = _stream_length(video, container)
+    if length <= 0:
+        raise MediaError("FFprobe không xác định được thời lượng video.")
+    return {
+        "duration": length,
+        "width": video.get("width"),
+        "height": video.get("height"),
+        "fps": fps,
+        "fps_rational": frame_rate,
+        "video_codec": video.get("codec_name"),
+        "audio_tracks": tracks,
+    }
+
+
+def duration(path: Path) -> float:
+    data = _probe(Path(path))
+    stream = next(iter(data.get("streams", [])), {})
+    return _stream_length(stream, data.get("format", {}))
+
+
+def _wav_options(rate: int = RATE, channels: int = CHANNELS) -> list[str]:
+    return ["-ar", str(rate), "-ac", str(channels), "-c:a", "pcm_s16le", "-rf64", "auto"]
+
+
+def extract_audio(video, dst, stream=None, check=None, progress=None, total_duration=None) -> None:
+    dst = Path(dst)
+    working = _working(dst)
+    audio_map = f"0:{int(stream)}" if stream is not None else "0:a:0"
+    filters = "aresample=async=1:first_pts=0"
+    if total_duration is not None:
+        filters += f",apad=whole_dur={total_duration:.6f},atrim=duration={total_duration:.6f}"
+    try:
+        _ffmpeg(
+            [*_ffmpeg_input(Path(video)), "-map", audio_map, "-vn", "-af", filters,
+             *_wav_options(), str(working)],
+            check, progress,
+        )
+        working.replace(dst)
+    finally:
+        working.unlink(missing_ok=True)
+
+
+def extract_window(source, dst, start, length, check=None) -> None:
+    dst = Path(dst)
+    working = _working(dst)
+    try:
+        _ffmpeg(
+            ["-ss", f"{start:.6f}", *_ffmpeg_input(Path(source)), "-map", "0:a:0",
+             "-t", f"{length:.6f}", *_wav_options(16000, 1), str(working)],
+            check,
+        )
+        working.replace(dst)
+    finally:
+        working.unlink(missing_ok=True)
+
+
+def _silent_track(dst: Path, length: float, check: Check | None, progress: Progress | None = None) -> None:
+    working = _working(dst)
+    try:
+        _ffmpeg(
+            ["-f", "lavfi", "-i", f"anullsrc=r={RATE}:cl=stereo", "-t", f"{length:.6f}",
+             *_wav_options(), str(working)],
+            check, progress,
+        )
+        working.replace(dst)
+    finally:
+        working.unlink(missing_ok=True)
+
+
+def _selected_track(tracks: list[dict], requested: int | None) -> dict:
+    if not tracks:
+        raise MediaError("Video không có đường âm thanh.")
+    if requested is not None:
+        for track in tracks:
+            if track["index"] == requested:
+                return track
+        raise MediaError(f"Không tìm thấy đường âm thanh số {requested}.")
+    return max(tracks, key=lambda track: (
+        not track.get("commentary"),
+        track.get("role") not in ("music", "effects"),
+        track.get("default", False),
+        track.get("role") is None,
+    ))
+
+
+def _named_stems(tracks: list[dict], selected: dict, overrides: dict | None) -> dict[str, int]:
+    separated = dict(overrides or {})
+    available = {track["index"] for track in tracks}
+    if not set(separated) <= set(STEMS) or not set(separated.values()) <= available:
+        raise MediaError("Chọn các đường âm thanh có trong video.")
+    if len(set(separated.values())) != len(separated):
+        raise MediaError("Chọn một đường âm thanh riêng cho mỗi stem.")
+    language = selected.get("language", "und")
+    for stem in STEMS:
+        if stem in separated:
+            continue
+        candidates = [
+            track for track in tracks
+            if track["role"] == stem and track["index"] not in separated.values()
+        ]
+        if stem == "dialogue":
+            if selected in candidates:
+                candidates = [selected]
+            elif language != "und":
+                candidates = [track for track in candidates if track["language"] == language]
+        if len(candidates) == 1:
+            separated[stem] = candidates[0]["index"]
+    return separated
+
+
+def _bandit_assets() -> tuple[Path, Path]:
+    source = Path(os.environ.get(
+        "VIDEO_TRANSLATOR_BANDIT_SOURCE", _ROOT / "models/bandit-v2/source",
+    )).expanduser().resolve()
+    model = Path(os.environ.get(
+        "VIDEO_TRANSLATOR_BANDIT_CHECKPOINT", _ROOT / "models/bandit-v2/model.ckpt",
+    )).expanduser().resolve()
+    if not (source / "configs/models/bandit-mus64.yaml").is_file() or not model.is_file():
+        raise MediaError(
+            "Thiếu mã nguồn hoặc trọng số BandIt v2. Chạy download_models.bat và xem hướng dẫn "
+            "cho bản ghi Zenodo 12701995, hoặc chọn ba đường âm thanh gốc nếu video có sẵn."
+        )
+    return source, model
+
+
+def _separation_cache(job_dir: Path, video: Path, stream: int, source: Path, model: Path) -> Path:
+    video_stat, model_stat = video.stat(), model.stat()
+    config = (source / "configs/models/bandit-mus64.yaml").read_bytes()
+    key = repr((
+        "bandit-v2-8s-1s-cache-v1", video_stat.st_size, video_stat.st_mtime_ns, stream,
+        str(source), str(model), model_stat.st_size, model_stat.st_mtime_ns, config,
+    )).encode()
+    path = job_dir / "cache" / ("bandit-" + hashlib.sha256(key).hexdigest()[:24])
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def separate(
+    video, job_dir, info, stream=None, device="cpu", mode="auto", check=None,
+    progress=None, stem_streams=None,
+) -> dict[str, Path]:
+    job_dir = Path(job_dir).resolve()
+    job_dir.mkdir(parents=True, exist_ok=True)
+    outputs = {stem: job_dir / f"{stem}.wav" for stem in STEMS}
+    tracks = info["audio_tracks"]
+    selected = _selected_track(tracks, stream)
+    length = info["duration"]
+    if mode == "none":
+        extract_audio(video, outputs["dialogue"], selected["index"], check, None, length)
+        _silent_track(outputs["music"], length, check)
+        _silent_track(outputs["effects"], length, check, progress)
+        return outputs
+
+    named = _named_stems(tracks, selected, stem_streams)
+    if mode != "bandit" and len(named) == len(STEMS):
+        for position, (stem, output) in enumerate(outputs.items()):
+            def report(value: float, offset: int = position) -> None:
+                if progress:
+                    progress((offset * length + min(value, length)) / len(STEMS))
+
+            extract_audio(video, output, named[stem], check, report, length)
+        return outputs
+    if mode == "tracks":
+        raise MediaError(
+            "Không tìm thấy đủ ba đường lời thoại, nhạc và hiệu ứng có nhãn riêng. "
+            "Hãy chọn thủ công ba đường hoặc dùng BandIt."
+        )
+    source, model = _bandit_assets()
+    cache = _separation_cache(job_dir, Path(video), selected["index"], source, model)
+    mixed = cache / "source_audio.wav"
+    if not mixed.is_file():
+        extract_audio(video, mixed, selected["index"], check, total_duration=length)
+    try:
+        _run(
+            [sys.executable, str(Path(__file__).resolve()), "--bandit", str(source), str(model),
+             str(mixed), str(job_dir), str(device)],
+            check, progress,
+        )
+    finally:
+        for path in outputs.values():
+            _working(path).unlink(missing_ok=True)
+    shutil.rmtree(cache, ignore_errors=True)
+    return outputs
+
+
+def _load_bandit(source: Path, checkpoint: Path, device: str):
+    import torch
+    import yaml
+
+    sys.path.insert(0, str(source))
+    from src.models.bandit.bandit import Bandit
+
+    config = yaml.safe_load((source / "configs/models/bandit-mus64.yaml").read_text(encoding="utf-8"))
+    model = Bandit(fs=RATE, stems=["speech", "music", "sfx"], **config["kwargs"])
+    checkpoint_data = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    state = checkpoint_data.get("state_dict", checkpoint_data)
+    weights = {key.removeprefix("model."): value for key, value in state.items() if key.startswith("model.")}
+    model.load_state_dict(weights or state, strict=True)
+    return model.eval().to(device)
+
+
+def _bandit_inference(source: Path, checkpoint: Path, mixture: Path, job_dir: Path, device: str) -> None:
+    import torch
+
+    actual_device = "cuda" if device != "cpu" and torch.cuda.is_available() else "cpu"
+    if actual_device == "cpu":
+        torch.set_num_threads(min(4, os.cpu_count() or 1))
+    outputs = {stem: _working(job_dir / f"{stem}.wav") for stem in STEMS}
+    try:
+        for inference_device in (("cuda", "cpu") if actual_device == "cuda" else ("cpu",)):
+            try:
+                _write_bandit_stems(source, checkpoint, mixture, outputs, inference_device)
+                break
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+                if inference_device != "cuda" or not (
+                    isinstance(exc, torch.cuda.OutOfMemoryError)
+                    or any(word in str(exc).lower() for word in ("cuda", "cudnn", "cublas"))
+                ):
+                    raise
+                print(f"BandIt chuyển sang CPU sau lỗi GPU: {exc}", flush=True)
+            finally:
+                if inference_device == "cuda":
+                    torch.cuda.empty_cache()
+        for stem, path in outputs.items():
+            path.replace(job_dir / f"{stem}.wav")
+    finally:
+        for path in outputs.values():
+            path.unlink(missing_ok=True)
+
+
+def _write_bandit_stems(source, checkpoint, mixture, outputs, device) -> None:
+    import contextlib
+
+    import numpy as np
+    import soundfile as sf
+    import torch
+
+    network = None
+    window = 8 * RATE
+    overlap = RATE
+    hop = window - overlap
+    ramp = (0.5 - 0.5 * np.cos(np.linspace(0, math.pi, overlap, dtype=np.float32)))[:, None]
+    previous = None
+    source_names = {"dialogue": "speech", "music": "music", "effects": "sfx"}
+    with sf.SoundFile(mixture) as audio, contextlib.ExitStack() as stack, torch.inference_mode():
+        output_format = "RF64" if len(audio) * CHANNELS * 2 + 1024 >= 2 ** 32 else "WAV"
+        writers = {
+            stem: stack.enter_context(sf.SoundFile(
+                path, mode="w", samplerate=RATE, channels=CHANNELS, format=output_format, subtype="PCM_16"
+            ))
+            for stem, path in outputs.items()
+        }
+        for offset in range(0, len(audio), hop):
+            actual_frames = min(window, len(audio) - offset)
+            last = offset + actual_frames >= len(audio)
+            cached = mixture.parent / f"chunk-{offset // hop:08d}.npy"
+            if cached.is_file():
+                prediction = np.load(cached, allow_pickle=False)
+                if prediction.shape != (len(STEMS), actual_frames, CHANNELS):
+                    raise MediaError(f"Đoạn âm thanh đã lưu không hợp lệ: {cached.name}")
+            else:
+                if network is None:
+                    network = _load_bandit(source, checkpoint, device)
+                audio.seek(offset)
+                chunk = audio.read(window, dtype="float32", always_2d=True)
+                if actual_frames < window:
+                    chunk = np.pad(chunk, ((0, window - actual_frames), (0, 0)))
+                # BandIt uses a mono input. Treat the stereo channels as independent batch items.
+                tensor = torch.from_numpy(chunk.T.copy()).unsqueeze(1).to(device)
+                estimates = network({"mixture": {"audio": tensor}})["estimates"]
+                prediction = np.stack([
+                    estimates[source_names[stem]]["audio"].squeeze(1).transpose(0, 1).cpu().numpy()[:actual_frames]
+                    for stem in STEMS
+                ])
+                del estimates, tensor
+                temporary = _working(cached)
+                np.save(temporary, prediction, allow_pickle=False)
+                temporary.replace(cached)
+            current = dict(zip(STEMS, prediction, strict=True))
+            for stem, samples in current.items():
+                boundary = actual_frames if last else hop
+                if previous is not None:
+                    shared = min(overlap, actual_frames)
+                    samples[:shared] = previous[stem][:shared] * (1 - ramp[:shared]) + samples[:shared] * ramp[:shared]
+                writers[stem].write(np.clip(samples[:boundary], -1, 1))
+            if last:
+                print(f"out_time_us={round(len(audio) * 1_000_000 / RATE)}", flush=True)
+                break
+            previous = {stem: samples[hop:].copy() for stem, samples in current.items()}
+            print(f"out_time_us={round((offset + hop) * 1_000_000 / RATE)}", flush=True)
+
+
+def _transform_clip(source: Path, dst: Path, tempo: float, pitch: float, check) -> None:
+    ratio = 2 ** (pitch / 12)
+    pitch_rate = round(RATE * ratio)
+    remaining = tempo / (pitch_rate / RATE)
+    filters = [f"aresample={RATE}"]
+    if pitch_rate != RATE:
+        filters.extend([f"asetrate={pitch_rate}", f"aresample={RATE}"])
+    while remaining > 2:
+        filters.append("atempo=2")
+        remaining /= 2
+    while remaining < 0.5:
+        filters.append("atempo=0.5")
+        remaining *= 2
+    if abs(remaining - 1) > 1e-5:
+        filters.append(f"atempo={remaining:.8f}")
+    _ffmpeg(
+        [*_ffmpeg_input(source), "-map", "0:a:0", "-af", ",".join(filters), *_wav_options(), str(dst)],
+        check,
+    )
+
+
+def build_dialogue(clips, dst, total_duration, check=None, progress=None) -> None:
+    """Render time-adjusted speech clips and mix coincident dialogue with bounded memory."""
+    import numpy as np
+    import soundfile as sf
+
+    dst = Path(dst).resolve()
+    working = _working(dst)
+    count = max(1, round(total_duration * RATE))
+    block_size = 4 * RATE
+    output_format = "RF64" if count * CHANNELS * 4 + 1024 >= 2 ** 32 else "WAV"
+    try:
+        with tempfile.TemporaryDirectory(prefix="dub-", dir=dst.parent) as workspace:
+            prepared = []
+            for number, clip in enumerate(sorted(clips, key=lambda item: item["start"])):
+                tempo = float(clip.get("tempo", 1))
+                pitch = float(clip.get("pitch", 0))
+                if not 0.25 <= tempo <= 4 or not -12 <= pitch <= 12:
+                    raise MediaError("Tốc độ hoặc cao độ giọng nằm ngoài phạm vi hỗ trợ.")
+                start = max(0, round(float(clip["start"]) * RATE))
+                if start >= count:
+                    continue
+                rendered = Path(workspace) / f"{number}.wav"
+                _transform_clip(Path(clip["path"]), rendered, tempo, pitch, check)
+                prepared.append((start, start + sf.info(rendered).frames, rendered))
+
+            with sf.SoundFile(
+                working, mode="w", samplerate=RATE, channels=CHANNELS, format=output_format, subtype="FLOAT",
+            ) as writer:
+                active = []
+                index = 0
+                for offset in range(0, count, block_size):
+                    if check:
+                        check()
+                    stop = min(offset + block_size, count)
+                    combined = np.zeros((stop - offset, CHANNELS), dtype=np.float32)
+                    active = [clip for clip in active if clip[1] > offset]
+                    while index < len(prepared) and prepared[index][0] < stop:
+                        active.append(prepared[index])
+                        index += 1
+                    for start, end, rendered in active:
+                        first = max(start, offset)
+                        last = min(end, stop)
+                        if last <= first:
+                            continue
+                        with sf.SoundFile(rendered) as clip_file:
+                            clip_file.seek(first - start)
+                            combined[first - offset:last - offset] += clip_file.read(
+                                last - first, dtype="float32", always_2d=True,
+                            )
+                    writer.write(combined)
+                    if progress:
+                        progress(stop / RATE)
+        working.replace(dst)
+    finally:
+        working.unlink(missing_ok=True)
+
+
+def mix_audio(stems, dst, levels, total_duration, check=None, progress=None) -> None:
+    dst = Path(dst).resolve()
+    working = _working(dst)
+    if not stems:
+        raise MediaError("Không có đường âm thanh để trộn.")
+    args = []
+    filters = []
+    for name, source in stems.items():
+        gain = float(levels.get(name, 0 if name == "dialogue" else 100))
+        if not 0 <= gain <= 150:
+            raise MediaError("Âm lượng phải trong khoảng 0–150%.")
+        input_index = len(filters)
+        args.extend(_ffmpeg_input(Path(source)))
+        filters.append(
+            f"[{input_index}:a:0]aresample={RATE},aformat=channel_layouts=stereo,volume={gain / 100:.6f}[a{input_index}]"
+        )
+    labels = "".join(f"[a{index}]" for index in range(len(filters)))
+    filters.append(
+        f"{labels}amix=inputs={len(filters)}:normalize=0:duration=longest:dropout_transition=0,"
+        f"alimiter=limit=0.891:level=0:latency=1,apad=whole_dur={total_duration:.6f},"
+        f"atrim=duration={total_duration:.6f}[mix]"
+    )
+    try:
+        _ffmpeg(
+            [*args, "-filter_complex", ";".join(filters), "-map", "[mix]", *_wav_options(), str(working)],
+            check, progress,
+        )
+        working.replace(dst)
+    finally:
+        working.unlink(missing_ok=True)
+
+
+def _timestamp(seconds: float, fmt: str) -> str:
+    resolution = 100 if fmt == "ass" else 1000
+    value = max(0, round(seconds * resolution))
+    span, fraction = divmod(value, resolution)
+    hh, rest = divmod(span, 3600)
+    mm, ss = divmod(rest, 60)
+    if fmt == "ass":
+        return f"{hh}:{mm:02}:{ss:02}.{fraction:02}"
+    separator = "," if fmt == "srt" else "."
+    return f"{hh:02}:{mm:02}:{ss:02}{separator}{fraction:03}"
+
+
+_ASS_HEADER = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+WrapStyle: 0
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,54,&H00FFFFFF,&H000000FF,&H00000000,&H68000000,-1,0,0,0,100,100,0,0,1,3,1,2,64,64,60,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+
+
+def write_subtitles(segments: Iterable[dict], directory: Path) -> dict[str, Path]:
+    from html import escape
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    files = {fmt: directory / f"subtitles.{fmt}" for fmt in ("srt", "vtt", "ass")}
+    segments = sorted(
+        (item for item in segments if (item.get("translation") or "").strip()),
+        key=lambda item: item["start"],
+    )
+    for fmt, path in files.items():
+        working = _working(path)
+        with working.open("w", encoding="utf-8", newline="\n") as subtitles:
+            if fmt == "vtt":
+                subtitles.write("WEBVTT\n\n")
+            elif fmt == "ass":
+                subtitles.write(_ASS_HEADER)
+            for number, item in enumerate(segments, start=1):
+                start = float(item["start"])
+                end = max(start + (0.010 if fmt == "ass" else 0.001), float(item["end"]))
+                a, b = _timestamp(start, fmt), _timestamp(end, fmt)
+                lines = [line.strip() for line in item["translation"].splitlines() if line.strip()]
+                if fmt == "ass":
+                    safe_lines = [line.translate(str.maketrans({"\\": "＼", "{": "｛", "}": "｝"})) for line in lines]
+                    ass_text = r"\N".join(safe_lines)
+                    subtitles.write(f"Dialogue: 0,{a},{b},Default,,0,0,0,,{ass_text}\n")
+                else:
+                    text = "\n".join(escape(line, quote=False) for line in lines)
+                    prefix = f"{number}\n" if fmt == "srt" else ""
+                    subtitles.write(f"{prefix}{a} --> {b}\n{text}\n\n")
+        working.replace(path)
+    return files
+
+
+def export_video(
+    video, mixed, dst, subtitles=None, subtitle_mode="none", keep_original=False,
+    original_stream=None, total_duration=None, check=None, progress=None,
+) -> str:
+    video, dst = Path(video).resolve(), Path(dst).resolve()
+    working = _working(dst)
+    is_mp4 = dst.suffix.lower() == ".mp4"
+    if not is_mp4 and dst.suffix.lower() != ".mkv":
+        raise MediaError("Định dạng xuất phải là MP4 hoặc MKV.")
+    info = probe(video)
+    args = [*_ffmpeg_input(video), *_ffmpeg_input(Path(mixed))]
+    mapping = ["-map", "0:V:0", "-map", "1:a:0"]
+    metadata = ["-metadata:s:a:0", "language=vie", "-metadata:s:a:0", "title=Tiếng Việt"]
+    metadata += ["-disposition:a:0", "default"]
+    if keep_original:
+        track = _selected_track(info["audio_tracks"], original_stream)
+        mapping += ["-map", f"0:{track['index']}"]
+        metadata += [
+            "-metadata:s:a:1", f"language={track['language']}",
+            "-metadata:s:a:1", "title=Âm thanh gốc", "-disposition:a:1", "0",
+        ]
+        length = info["duration"] if total_duration is None else total_duration
+        metadata += ["-filter:a:1", f"apad=whole_dur={length:.6f},atrim=duration={length:.6f}"]
+    if subtitle_mode == "soft":
+        fmt = "srt" if is_mp4 else "ass"
+        if not subtitles or fmt not in subtitles:
+            raise MediaError("Thiếu tệp phụ đề đã tạo.")
+        args += [
+            "-protocol_whitelist", "file,pipe", "-i", str(Path(subtitles[fmt]).resolve()),
+        ]
+        mapping += ["-map", "2:s:0"]
+        metadata += ["-c:s", "mov_text" if is_mp4 else "ass", "-metadata:s:s:0", "language=vie"]
+    audio = ["-c:a", "aac", "-b:a", "192k"]
+    container = ["-movflags", "+faststart"] if is_mp4 else []
+    width, height = info["width"] or 0, info["height"] or 0
+    pixel_format = "yuv444p" if (width % 2 or height % 2) else "yuv420p"
+    encoding = [
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", pixel_format,
+        "-fps_mode", "passthrough",
+    ]
+    try:
+        if subtitle_mode == "burn":
+            if not subtitles or "ass" not in subtitles:
+                raise MediaError("Thiếu tệp ASS để chèn phụ đề vào hình ảnh.")
+            with tempfile.TemporaryDirectory(prefix="subtitles-", dir=dst.parent) as workspace:
+                shutil.copyfile(subtitles["ass"], Path(workspace) / "burn.ass")
+                _ffmpeg(
+                    [*args, *mapping, *metadata, *audio, "-vf", "subtitles=filename=burn.ass",
+                     *encoding, *container, str(working)], check, progress, Path(workspace),
+                )
+            result = "encode"
+        else:
+            try:
+                _ffmpeg(
+                    [*args, *mapping, *metadata, *audio, "-c:v", "copy", *container, str(working)],
+                    check, progress,
+                )
+                result = "copy"
+            except MediaError as exc:
+                reason = str(exc).lower()
+                if not any(message in reason for message in (
+                    "not currently supported in container", "not supported in the official specification",
+                    "could not find tag for codec",
+                    "codec not supported",
+                )):
+                    raise
+                _ffmpeg(
+                    [*args, *mapping, *metadata, *audio, *encoding, *container, str(working)],
+                    check, progress,
+                )
+                result = "encode"
+        working.replace(dst)
+        return result
+    finally:
+        working.unlink(missing_ok=True)
+
+
+if __name__ == "__main__" and len(sys.argv) == 7 and sys.argv[1] == "--bandit":
+    _bandit_inference(*(Path(argument) for argument in sys.argv[2:6]), sys.argv[6])
