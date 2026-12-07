@@ -10,7 +10,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .system import CREATE_NO_WINDOW, ROOT, executable, nvidia_smi
+from .system import CREATE_NO_WINDOW, ROOT, executable, nvidia_smi, prepare_child_python
 
 
 TORCH = ("torch==2.8.0", "torchaudio==2.8.0")
@@ -63,11 +63,12 @@ def missing_dependencies():
 
 
 def _command(command, *, timeout, label):
+    command, environment = prepare_child_python(command)
     try:
         result = subprocess.run(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace", cwd=ROOT,
-            timeout=timeout, creationflags=CREATE_NO_WINDOW,
+            timeout=timeout, env=environment, creationflags=CREATE_NO_WINDOW,
         )
     except (OSError, subprocess.SubprocessError) as error:
         raise BanditRuntimeError(f"Không chạy được {label} ({type(error).__name__}).") from error

@@ -1,15 +1,18 @@
-"""Run and stop the native desktop web server and its independent worker."""
+"""Run the VietDub web server and its supervised worker in one console."""
 
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+import errno
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import json
 import logging
 import os
 from pathlib import Path
+import platform
 import re
+import signal
 import shutil
 import socket
 import subprocess
@@ -17,23 +20,21 @@ import sys
 import tarfile
 import threading
 import time
-import traceback
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import ProxyHandler, build_opener
+from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
-import webbrowser
 
 from dotenv import load_dotenv
 import psutil
-from backend.runtime_logs import configure_log, redact, service_logger, stream_process_log
-from .app_window import AppWindow, browser_executable, owned_children, stop_owned
+from backend.runtime_logs import SUCCESS, configure_log, redact, service_logger, stream_process_log, write_terminal
+from backend.web_address import DEFAULT_HOST, configured_host, configured_port, http_url, local_probe_host
 
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / ".runtime"
 STATE = RUNTIME / "instance.json"
-load_dotenv(ROOT / ".env")
+load_dotenv(ROOT / ".env", encoding="utf-8-sig")
 LOCAL_HTTP = build_opener(ProxyHandler({}))
 LOGGER = logging.getLogger(__name__)
 
@@ -47,48 +48,9 @@ def settings_path(name: str, default: str) -> Path:
     return (ROOT / path).resolve()
 
 
-def log_directory() -> Path:
-    path = settings_path("VIDEO_TRANSLATOR_LOGS", "logs")
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
 def startup_message(message: str, *, error: bool = False) -> None:
-    safe_message = redact(message)
-    severity = logging.ERROR if error else logging.WARNING if "WARNING:" in safe_message else logging.INFO
-    service_logger("startup").log(severity, "%s", safe_message)
-    print(safe_message, file=sys.stderr if error else sys.stdout, flush=True)
-
-
-def show_recent_log(path: Path) -> None:
-    if path.is_file():
-        with path.open("rb") as log:
-            log.seek(max(0, path.stat().st_size - 40_000))
-            for raw in log:
-                try:
-                    record = json.loads(raw)
-                except (ValueError, UnicodeDecodeError):
-                    continue
-                if record.get("level") in {"WARNING", "ERROR", "CRITICAL"} and record.get("message"):
-                    print(redact(record["message"]), file=sys.stderr, flush=True)
-
-
-class LoggingStream:
-    encoding = "utf-8"
-
-    def __init__(self, service, level):
-        self.logger = service_logger(service)
-        self.level = level
-
-    def write(self, message):
-        stream_process_log(message.splitlines(), self.logger, self.level)
-        return len(message)
-
-    def flush(self):
-        pass
-
-    def isatty(self):
-        return False
+    level = logging.ERROR if error else logging.WARNING if "WARNING:" in message else logging.INFO
+    service_logger("startup").log(level, "%s", message)
 
 
 @contextmanager
@@ -117,7 +79,7 @@ def process_lock(name: str):
 def local_json(url: str, *, include_error: bool = False) -> dict | None:
     try:
         try:
-            response = LOCAL_HTTP.open(url, timeout=2)
+            response = LOCAL_HTTP.open(Request(url, headers={"User-Agent": "VietDub-Supervisor"}), timeout=2)
         except HTTPError as error:
             if not include_error:
                 error.close()
@@ -140,7 +102,10 @@ def current_instance() -> dict | None:
         if abs(process.create_time() - state["created"]) > 0.05 or process.status() == psutil.STATUS_ZOMBIE:
             return None
         arguments = process.cmdline()
-        if "tools.desktop" not in arguments or token not in arguments:
+        if "tools.desktop" not in arguments or not (
+            (state.get("foreground") is True and {"start", "backup"}.intersection(arguments))
+            or ("serve" in arguments and token in arguments)
+        ):
             return None
         return state
     except (OSError, ValueError, KeyError, TypeError, psutil.Error):
@@ -156,8 +121,8 @@ def database_preflight() -> None:
         status = check_database(store, initialize=False)
     finally:
         store.close()
-    level = "PASS" if status["status"] == "ready" else "WARNING"
-    startup_message(f"MySQL {level}: {status['message']}")
+    level = SUCCESS if status["status"] == "ready" else logging.WARNING
+    service_logger("startup").log(level, "%s", status["message"], extra={"component": "MySQL"})
     if status.get("hint") and status["status"] != "ready":
         startup_message(str(status["hint"]))
 
@@ -176,14 +141,16 @@ def check_prerequisites() -> None:
             startup_message(f"{default} WARNING: thiếu chương trình. Hãy cài FFmpeg hoặc đặt {setting} trong .env.")
 
 
-def child_options(*, detached: bool = False) -> dict:
+def child_options(*, isolated: bool = False) -> dict:
     if os.name == "nt":
-        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP if detached else subprocess.CREATE_NO_WINDOW
+        flags = subprocess.CREATE_NO_WINDOW
+        if isolated:
+            flags |= subprocess.CREATE_NEW_PROCESS_GROUP
         info = subprocess.STARTUPINFO()
         info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         info.wShowWindow = subprocess.SW_HIDE
         return {"creationflags": flags, "startupinfo": info}
-    return {"start_new_session": detached}
+    return {"start_new_session": isolated}
 
 
 def worker_interpreter() -> str:
@@ -209,12 +176,12 @@ def local_ollama(*, required: bool = False, wait: bool = True):
     if command is None:
         if required:
             raise RuntimeError("Thiếu Ollama. Chạy install.bat hoặc khai báo OLLAMA_PATH.")
-        print("Chưa có Ollama. Các tác vụ dịch cần Ollama và mô hình Qwen.", flush=True)
+        service_logger("ollama").warning("Chưa có Ollama. Các tác vụ dịch cần Ollama và mô hình Qwen.")
         yield configured
         return
     env = {**os.environ, "OLLAMA_HOST": address.netloc, "OLLAMA_NO_CLOUD": "1"}
     process = subprocess.Popen([command, "serve"], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **child_options())
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **child_options(isolated=True))
     reader = threading.Thread(target=copy_process_log, args=(process, "ollama"), daemon=True)
     reader.start()
     try:
@@ -243,260 +210,344 @@ def local_ollama(*, required: bool = False, wait: bool = True):
         reader.join(timeout=2)
 
 
-def health(port: int) -> dict | None:
-    body = local_json(f"http://127.0.0.1:{port}/health")
+def health(url: str) -> dict | None:
+    body = local_json(url + "/health")
     return body if body and body.get("status") == "ok" and body.get("service") == "vietdub" else None
 
 
-def readiness(port: int) -> dict:
-    return local_json(f"http://127.0.0.1:{port}/ready", include_error=True) or {}
+def check_web_assets(url: str) -> None:
+    request = Request(url + "/static/style.css", method="HEAD", headers={"User-Agent": "VietDub-Supervisor"})
+    with LOCAL_HTTP.open(request, timeout=3) as response:
+        if response.status != 200 or response.headers.get_content_type() != "text/css":
+            raise RuntimeError("Máy chủ đang chạy nhưng chưa phục vụ được tài nguyên của giao diện web.")
 
 
-def ensure_port(port: int) -> None:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.5)
-        if sock.connect_ex(("127.0.0.1", port)) == 0:
-            raise RuntimeError(f"Cổng {port} đang được sử dụng. Hãy kiểm tra tiến trình đang lắng nghe.")
+def readiness(url: str) -> dict:
+    return local_json(url + "/ready", include_error=True) or {}
+
+
+def listen_on(host: str, port: int) -> socket.socket:
+    try:
+        answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as error:
+        raise RuntimeError(f"Không phân giải được host {host}. Kiểm tra VIDEO_TRANSLATOR_HOST hoặc dùng 127.0.0.1.") from error
+    family, kind, proto, _, address = next((answer for answer in answers if answer[0] == socket.AF_INET), answers[0])
+    listener = socket.socket(family, kind, proto)
+    try:
+        if os.name == "nt":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == socket.AF_INET6:
+            listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        listener.bind(address)
+        listener.listen(128)
+    except OSError as error:
+        listener.close()
+        if error.errno in {errno.EADDRINUSE, 10048} or getattr(error, "winerror", None) == 10048:
+            raise RuntimeError(
+                f"Cổng {port} tại {host} đang được sử dụng. Đặt VIDEO_TRANSLATOR_PORT trong .env hoặc dùng --port khác."
+            ) from error
+        if os.name == "nt" and (error.errno == 10013 or getattr(error, "winerror", None) == 10013):
+            raise RuntimeError(
+                f"Windows từ chối cổng {port} tại {host}. Cổng có thể đang được giữ riêng. Dùng --port khác trong start.bat."
+            ) from error
+        raise RuntimeError(f"Không thể lắng nghe tại {http_url(host, port)}. Kiểm tra host, cổng và quyền truy cập.") from error
+    return listener
 
 
 def copy_process_log(process: subprocess.Popen, service: str) -> None:
-    with process.stdout as lines:
-        stream_process_log(lines, service_logger(service))
+    if process.stdout is not None:
+        with process.stdout as lines:
+            stream_process_log(lines, service_logger(service))
 
 
-def serve(token: str, port: int) -> None:
-    import uvicorn
+def owned_children(parent: psutil.Process) -> list[psutil.Process]:
+    try:
+        return parent.children(recursive=True)
+    except psutil.Error:
+        return []
 
-    if not re.fullmatch(r"[0-9a-f]{32}", token):
-        raise RuntimeError("Mã khởi động không hợp lệ.")
-    with process_lock("instance.lock"):
-        os.environ["VIDEO_TRANSLATOR_PORT"] = str(port)
-        worker_stop = RUNTIME / f"worker-{token}.stop"
-        app_stop = RUNTIME / f"app-{token}.stop"
-        window_open = RUNTIME / f"app-{token}.open"
-        temporary_state = RUNTIME / f"{token}.json"
-        process = psutil.Process()
-        state = {"pid": process.pid, "created": process.create_time(), "token": token, "port": port,
-                 "web_online": False, "worker_status": "waiting", "window_status": "idle"}
 
-        def publish(**updates):
-            state.update(updates)
-            temporary_state.write_text(json.dumps(state), encoding="utf-8")
-            for attempt in range(5):
-                try:
-                    temporary_state.replace(STATE)
-                    return
-                except PermissionError:
-                    if attempt == 4:
-                        raise
-                    time.sleep(0.02)
-
-        publish()
-        config = uvicorn.Config("backend.main:app", host="127.0.0.1", port=port,
-                                timeout_graceful_shutdown=15, access_log=False, log_config=None)
-        server = uvicorn.Server(config)
-        thread = threading.Thread(target=server.run, name="uvicorn-desktop", daemon=True)
-        worker = None
-        browser = None
-        log_reader = None
-        status_store = None
-        retry_at = 0.0
-        web_verified = False
-        known_children = set()
+def stop_owned(processes: list[psutil.Process]) -> None:
+    candidates = list(dict.fromkeys(processes))
+    signaled = []
+    for child in reversed(candidates):
         try:
-            thread.start()
-            with ExitStack() as services:
-                try:
-                    while not app_stop.is_file() and thread.is_alive():
-                        known_children = {child for child in known_children if child.is_running()}
-                        known_children.update(owned_children(process))
-                        if not web_verified:
-                            web_verified = server.started and bool(health(port))
-                            if not web_verified:
-                                time.sleep(0.25)
-                                continue
+            if child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+                child.terminate()
+                signaled.append(child)
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.Error as error:
+            LOGGER.warning("Không thể dừng tiến trình thuộc VietDub %s (%s).", child.pid, type(error).__name__)
+    _, remaining = psutil.wait_procs(signaled, timeout=3)
+    for child in remaining:
+        try:
+            if child.is_running():
+                child.kill()
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.Error as error:
+            LOGGER.warning("Không thể kết thúc tiến trình thuộc VietDub %s (%s).", child.pid, type(error).__name__)
+    psutil.wait_procs(remaining, timeout=2)
+
+
+@contextmanager
+def shutdown_signal(event: threading.Event):
+    signals = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGBREAK"):
+        signals.append(signal.SIGBREAK)
+    previous = {kind: signal.signal(kind, lambda *_args: event.set()) for kind in signals}
+    try:
+        yield
+    finally:
+        for kind, handler in previous.items():
+            signal.signal(kind, handler)
+
+
+class StartupReport:
+    def show(self, status, item, message, hint=""):
+        level = {"PASS": SUCCESS, "WARNING": logging.WARNING, "FAILED": logging.ERROR}[status]
+        logger = service_logger("startup")
+        logger.log(level, "%s", message, extra={"component": item})
+        if hint:
+            logger.log(level, "%s", hint, extra={"component": item})
+
+
+def runtime_diagnostics(report: StartupReport, stopping: threading.Event) -> None:
+    from check_system import ffmpeg_checks, hardware_checks, model_checks, storage_checks
+    from backend.ai import VietnameseTTS
+
+    try:
+        for diagnostic in (
+            lambda: ffmpeg_checks(report, stopping=stopping.is_set),
+            lambda: storage_checks(report), lambda: model_checks(report),
+            lambda: hardware_checks(report, deep=False, stopping=stopping.is_set),
+        ):
+            if stopping.is_set():
+                return
+            diagnostic()
+        if stopping.is_set():
+            return
+        installed = len([voice for voice in VietnameseTTS().voices() if voice.get("quality") == "neural"])
+        report.show("PASS" if installed else "WARNING", "TTS",
+                    f"{installed} giọng neural có tệp cục bộ. Kết quả kiểm thử từng giọng nằm trong báo cáo benchmark.")
+    except Exception:
+        if not stopping.is_set():
+            LOGGER.exception("Không thể hoàn tất chẩn đoán khởi động.")
+
+
+def report_listening(bound_ip, port, url, elapsed):
+    message = f"Web Server đã phản hồi HTTP. IP {bound_ip} · cổng {port} · URL {url} · {elapsed:.2f} giây."
+    logger = service_logger("startup")
+    if logger.isEnabledFor(SUCCESS):
+        logger.log(SUCCESS, "%s", message, extra={"component": "Web Server"})
+    else:
+        write_terminal({"timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"), "level": "SUCCESS",
+                        "service": "startup", "component": "Web Server", "message": message})
+
+
+def run_server(host: str, port: int, listener: socket.socket, stopping: threading.Event, started_at: float) -> None:
+    import uvicorn
+    from backend.store import Store
+    from backend.system import prepare_child_python
+
+    process = psutil.Process()
+    bound_ip = listener.getsockname()[0]
+    local_url = http_url(local_probe_host(bound_ip), port)
+    url = http_url(host, port) if host not in {bound_ip, "0.0.0.0", "::"} else local_url
+    os.environ["VIDEO_TRANSLATOR_HOST"] = host
+    os.environ["VIDEO_TRANSLATOR_BOUND_IP"] = bound_ip
+    os.environ["VIDEO_TRANSLATOR_PORT"] = str(port)
+    token = uuid4().hex
+    app_stop = RUNTIME / f"app-{token}.stop"
+    worker_stop = RUNTIME / f"worker-{token}.stop"
+    temporary = RUNTIME / f"{token}.json"
+    state = {"pid": process.pid, "created": process.create_time(), "token": token, "foreground": True,
+             "host": host, "port": port, "url": url, "performance": os.getenv("VIDEO_PERFORMANCE_MODE"),
+             "web_online": False, "worker_status": "waiting"}
+
+    def publish(**updates):
+        state.update(updates)
+        temporary.write_text(json.dumps(state), encoding="utf-8")
+        for attempt in range(5):
+            try:
+                temporary.replace(STATE)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.03)
+
+    config = uvicorn.Config("backend.main:app", host=bound_ip, port=port, log_config=None, access_log=False,
+                            proxy_headers=False, timeout_graceful_shutdown=12)
+    server = uvicorn.Server(config)
+    web_failure = []
+
+    def run_web():
+        try:
+            server.run(sockets=[listener])
+        except (Exception, SystemExit) as error:
+            web_failure.append(error)
+
+    web = threading.Thread(target=run_web, name="vietdub-web", daemon=True)
+    worker = None
+    reader = None
+    diagnostics = None
+    status_store = Store()
+    seen_children = set()
+    launch_deadline = time.monotonic() + 45
+    retry_at = 0.0
+    next_poll = 0.0
+    publish()
+    try:
+        web.start()
+        with ExitStack() as services:
+            try:
+                while not stopping.is_set() and not app_stop.is_file():
+                    if not web.is_alive():
+                        if web_failure:
+                            raise RuntimeError("Web Server không khởi động được.") from web_failure[0]
+                        raise RuntimeError("Web Server đã dừng bất ngờ.")
+                    seen_children = {child for child in seen_children if child.is_running()}
+                    seen_children.update(owned_children(process))
+                    now = time.monotonic()
+                    if not state["web_online"]:
+                        if server.started and health(local_url):
+                            check_web_assets(local_url)
                             publish(web_online=True)
+                            service_logger("startup").log(SUCCESS, "Backend FastAPI và tài nguyên giao diện web đã phản hồi.",
+                                                           extra={"component": "Ứng dụng"})
+                            report_listening(bound_ip, port, url, time.monotonic() - started_at)
+                            if url != local_url:
+                                service_logger("startup").info("Địa chỉ truy cập trực tiếp: %s", local_url,
+                                                               extra={"component": "Web Server"})
                             try:
                                 services.enter_context(local_ollama(wait=False))
-                            except (OSError, ValueError, RuntimeError) as error:
-                                print(f"Ollama WARNING: {error}", flush=True)
-                        if os.name == "nt" and window_open.is_file():
-                            if browser is None:
-                                publish(window_status="opening")
-                                window_open.unlink(missing_ok=True)
-                                try:
-                                    browser = AppWindow(f"http://127.0.0.1:{port}", RUNTIME / "browser-profile")
-                                except (OSError, ValueError, RuntimeError, psutil.Error):
-                                    traceback.print_exc()
-                                    publish(window_status="failed")
-                            else:
-                                window_open.unlink(missing_ok=True)
-                        if browser is not None:
-                            window_status = browser.state()
-                            if window_status != state["window_status"]:
-                                publish(window_status=window_status)
-                            if window_status == "closed":
-                                LOGGER.info("Cửa sổ VietDub đã đóng. Đang dừng các tiến trình của phiên này.")
-                                app_stop.touch()
-                                break
-                            if window_status == "failed":
-                                LOGGER.error("Trình duyệt không mở được cửa sổ VietDub.")
-                                browser.close()
-                                browser = None
-                        if worker is not None and worker.poll() is not None:
-                            if log_reader is not None:
-                                log_reader.join(timeout=1)
-                            LOGGER.warning("Worker dừng với mã %s. Xem nhật ký worker.", worker.returncode)
-                            worker = None
-                            retry_at = time.monotonic() + 30
+                            except (OSError, ValueError, RuntimeError):
+                                service_logger("ollama").exception("Không khởi động được dịch vụ Ollama.")
+                            diagnostics = threading.Thread(
+                                target=runtime_diagnostics, args=(StartupReport(), stopping),
+                                name="vietdub-diagnostics", daemon=True,
+                            )
+                            diagnostics.start()
+                        elif now >= launch_deadline:
+                            raise RuntimeError("Web Server không phản hồi /health trong 45 giây. Xem lỗi khởi động ở trên.")
+                    elif now >= next_poll:
+                        next_poll = now + 1.5
+                        if worker is not None and (code := worker.poll()) is not None:
+                            service_logger("worker").error("Worker thoát với mã %s. Sẽ thử lại sau 30 giây.", code)
+                            if reader is not None:
+                                reader.join(timeout=1)
+                            worker = reader = None
+                            retry_at = now + 30
                             publish(worker_status="failed")
-                        if worker is None and time.monotonic() >= retry_at and readiness(port).get("worker_can_start") is True:
-                            environment = {**os.environ, "VIDEO_WORKER_STOP_FILE": str(worker_stop),
-                                           "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"}
+                        if worker is None and now >= retry_at and readiness(local_url).get("worker_can_start") is True:
+                            env = {**os.environ, "VIDEO_WORKER_STOP_FILE": str(worker_stop), "VIDEO_LOG_RELAY": "1",
+                                   "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"}
                             try:
-                                worker = subprocess.Popen([worker_interpreter(), "-m", "backend.worker"], cwd=ROOT,
-                                                          env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                                          stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-                                                          **child_options())
+                                command, env = prepare_child_python([worker_interpreter(), "-m", "backend.worker"], env)
+                                worker = subprocess.Popen(command, cwd=ROOT,
+                                                          env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                                          stderr=subprocess.STDOUT, **child_options(isolated=True))
                             except OSError:
-                                traceback.print_exc()
-                                retry_at = time.monotonic() + 30
+                                service_logger("worker").exception("Không thể tạo tiến trình worker.")
+                                retry_at = now + 30
                                 publish(worker_status="failed")
                             else:
-                                log_reader = threading.Thread(target=copy_process_log, args=(worker, "worker"), daemon=True)
-                                log_reader.start()
+                                reader = threading.Thread(target=copy_process_log, args=(worker, "worker"), daemon=True)
+                                reader.start()
                                 publish(worker_status="starting")
                         if worker is not None and state["worker_status"] == "starting":
-                            from backend.store import Store
-
-                            if status_store is None:
-                                status_store = Store()
                             try:
-                                online = any(item["pid"] == worker.pid and item["status"] == "online"
-                                             for item in status_store.list_workers(max_age=15))
-                                if online:
+                                # Windows venv python.exe may delegate to its base interpreter.
+                                pids = {worker.pid}
+                                if os.name == "nt":
+                                    pids.update(child.pid for child in owned_children(psutil.Process(worker.pid)))
+                                if any(row["pid"] in pids and row["status"] == "online"
+                                       for row in status_store.list_workers(max_age=15)):
                                     publish(worker_status="online")
-                            except Exception:
-                                # The worker may still be starting while MySQL recovers.
-                                pass
-                        time.sleep(0.5 if worker is not None else 1)
-                    if not app_stop.is_file():
-                        raise RuntimeError("Web server đã dừng bất ngờ. Xem nhật ký server để biết chi tiết.")
-                finally:
-                    known_children.update(owned_children(process))
-                    server.should_exit = True
-                    if worker is not None:
-                        worker_stop.touch()
-                        try:
-                            worker.wait(timeout=float(os.getenv("VIDEO_WORKER_STOP_TIMEOUT", "30")) + 8)
-                        except subprocess.TimeoutExpired:
-                            LOGGER.warning("Worker không phản hồi yêu cầu lưu checkpoint trong thời gian chờ.")
-                    if browser is not None:
-                        browser.close()
-                    thread.join(timeout=25)
-        finally:
-            try:
-                # Includes outstanding installer and encoding helpers spawned by this server.
-                stop_owned([*known_children, *owned_children(process)])
-                if log_reader is not None:
-                    log_reader.join(timeout=3)
-                if status_store is not None:
-                    status_store.close()
+                                    service_logger("worker").log(SUCCESS, "Worker đã gửi heartbeat vào MySQL.")
+                            except Exception as error:
+                                LOGGER.debug("Đang chờ trạng thái worker (%s).", type(error).__name__)
+                    stopping.wait(0.25)
             finally:
-                for path in (STATE, app_stop, worker_stop, window_open, temporary_state):
-                    path.unlink(missing_ok=True)
+                stopping.set()
+                LOGGER.info("Đang dừng Web Server và lưu checkpoint của worker.")
+                seen_children.update(owned_children(process))
+                server.should_exit = True
+                if worker is not None:
+                    worker_stop.touch()
+                    try:
+                        worker.wait(timeout=_stop_timeout() + 6)
+                    except subprocess.TimeoutExpired:
+                        LOGGER.warning("Worker vượt thời gian lưu checkpoint, sẽ dừng tiến trình của phiên này.")
+                web.join(timeout=15)
+                if web.is_alive():
+                    server.force_exit = True
+                    web.join(timeout=2)
+    finally:
+        try:
+            stop_owned([*seen_children, *owned_children(process)])
+            if reader is not None:
+                reader.join(timeout=2)
+            if diagnostics is not None:
+                diagnostics.join(timeout=2)
+                stop_owned(owned_children(process))
+            status_store.close()
+        finally:
+            for path in (STATE, app_stop, worker_stop, temporary):
+                path.unlink(missing_ok=True)
 
 
-def open_app_window(token: str) -> None:
-    if (current_instance() or {}).get("window_status") == "open":
-        return
-    (RUNTIME / f"app-{token}.open").touch()
-    deadline = time.monotonic() + 35
-    while time.monotonic() < deadline:
-        instance = current_instance() or {}
-        if instance.get("token") != token:
-            break
-        if instance.get("window_status") == "open":
-            return
-        if instance.get("window_status") == "failed" and not (RUNTIME / f"app-{token}.open").exists():
-            break
-        time.sleep(0.2)
-    raise RuntimeError("Không mở được cửa sổ VietDub. Xem nhật ký khởi động và kiểm tra Microsoft Edge hoặc Google Chrome.")
+def _stop_timeout() -> int:
+    try:
+        return min(300, max(1, int(os.getenv("VIDEO_WORKER_STOP_TIMEOUT", "30"))))
+    except ValueError:
+        return 30
 
 
-def start(*, browser: bool = True, port: int = 8000) -> None:
-    use_window = browser and os.name == "nt"
-    if use_window:
-        browser_executable()
-    with process_lock("operation.lock"):
-        state = current_instance()
-        if state and (RUNTIME / f"app-{state['token']}.stop").is_file():
-            stop_instance()
-            state = current_instance()
-        if state:
-            port = state["port"]
-            token = state["token"]
-            if not health(port):
-                raise RuntimeError("Máy chủ đang khởi động hoặc đang dừng. Kiểm tra lại sau vài giây.")
-        else:
-            database_preflight()
-            ensure_port(port)
-            token = uuid4().hex
-            child = subprocess.Popen([sys.executable, "-m", "tools.desktop", "serve", token, "--port", str(port)],
-                                     cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, **child_options(detached=True))
-            server_log = log_directory() / f"server-{child.pid}.log"
-            deadline = time.monotonic() + 60
-            while time.monotonic() < deadline and child.poll() is None:
-                instance = current_instance() or {}
-                if instance.get("token") == token and instance.get("web_online") and health(port):
-                    break
-                time.sleep(0.25)
-            else:
-                if child.poll() is None:
-                    (RUNTIME / f"app-{token}.stop").touch()
-                show_recent_log(server_log)
-                show_recent_log(log_directory() / f"web-{child.pid}.log")
-                raise RuntimeError(f"Web chưa phản hồi /health. Xem {server_log}.")
+def start(*, host: str | None = None, port: int | None = None, performance: str | None = None) -> None:
+    from backend import __version__
+    from check_system import env_check, package_group, python_checks
 
-        url = f"http://127.0.0.1:{port}"
-        if use_window:
-            try:
-                open_app_window(token)
-            except RuntimeError:
-                if state is None:
-                    (RUNTIME / f"app-{token}.stop").touch()
-                raise
-        status = readiness(port)
-        deadline = time.monotonic() + 6
-        while status.get("database", {}).get("code") == "checking" and time.monotonic() < deadline:
-            time.sleep(0.25)
-            status = readiness(port)
-        mode = "sẵn sàng" if status.get("status") == "ready" else "giới hạn"
-        startup_message(f"Web Server PASS: /health đã phản hồi tại {url} (chế độ {mode}).")
-        if status.get("worker_can_start") is True:
-            deadline = time.monotonic() + 6
-            while time.monotonic() < deadline and (current_instance() or {}).get("worker_status") not in {"online", "failed"}:
-                time.sleep(0.25)
-        worker_status = (current_instance() or {}).get("worker_status")
-        if worker_status == "online":
-            startup_message("Worker PASS: MySQL đã nhận heartbeat của tiến trình worker.")
-        elif worker_status == "starting":
-            startup_message("Worker WARNING: tiến trình đã khởi động, đang chờ heartbeat.")
-        elif worker_status == "failed":
-            startup_message("Worker FAILED: tiến trình đã lỗi. Xem nhật ký worker.", error=True)
+    host, port = configured_host(host), configured_port(port)
+    mode = (performance or os.getenv("VIDEO_PERFORMANCE_MODE") or "balanced").strip().lower()
+    if mode == "saver":
+        mode = "economy"
+    if mode not in {"economy", "balanced", "high"}:
+        raise ValueError("VIDEO_PERFORMANCE_MODE phải là economy, balanced hoặc high.")
+    os.environ["VIDEO_PERFORMANCE_MODE"] = mode
+    os.environ["VIDEO_LOG_CONSOLE"] = "1"
+    os.environ.pop("VIDEO_LOG_RELAY", None)
+    configure_log("startup", console=True)
+    started_at = time.monotonic()
+    stopping = threading.Event()
+    try:
+        with process_lock("instance.lock"), shutdown_signal(stopping):
             if running := current_instance():
-                show_recent_log(log_directory() / f"worker-{running['pid']}.log")
-        else:
-            startup_message("Worker WARNING: đang chờ MySQL, FFmpeg/FFprobe hoặc thư mục lưu trữ. Xem /system.")
-            reasons = [status.get("database"), status.get("storage"), *status.get("media", {}).values()]
-            for item in reasons:
-                if item and item.get("status") != "ready" and item.get("message"):
-                    startup_message(str(item["message"]))
-    if browser and not use_window:
-        webbrowser.open(url)
-    if worker_status == "failed" and not use_window:
-        raise RuntimeError("Web vẫn đang chạy, nhưng tiến trình worker chưa khởi động được.")
+                raise RuntimeError(f"VietDub đang chạy tại {running.get('url') or http_url(DEFAULT_HOST, running['port'])}.")
+            with listen_on(host, port) as listener:
+                startup_message(f"VietDub {__version__} · Python {platform.python_version()} · "
+                                f"{platform.system()} {platform.machine()} · chế độ {mode}.")
+                report = StartupReport()
+                python_checks(report, False)
+                env_check(report)
+                package_group(report, "Thư viện web và dữ liệu", "requirements-core.txt", "FAILED")
+                package_group(report, "Thư viện xử lý AI", "requirements.txt", "WARNING")
+                if not (ROOT / "backend/templates/base.html").is_file() or not (ROOT / "backend/static/style.css").is_file():
+                    raise RuntimeError("Thiếu template hoặc tài nguyên tĩnh của giao diện. Khôi phục mã nguồn VietDub.")
+                service_logger("startup").info("Đang kiểm tra kết nối và schema trước khi khởi động worker.",
+                                              extra={"component": "MySQL"})
+                if not stopping.is_set():
+                    run_server(host, port, listener, stopping, started_at)
+            service_logger("startup").log(SUCCESS, "VietDub đã dừng. Cổng %d đã được trả lại.", port)
+    except OperationBusy as error:
+        running = current_instance() or {}
+        address = running.get("url") or (http_url(DEFAULT_HOST, running["port"]) if running else None)
+        detail = f"VietDub đã có một phiên đang chạy tại {address}." if address else "VietDub đang khởi động hoặc đang dừng."
+        raise RuntimeError(detail) from error
 
 
 def stop_instance() -> int | None:
@@ -505,7 +556,7 @@ def stop_instance() -> int | None:
         print("Chưa có phiên VietDub Studio đang được quản lý.")
         return None
     (RUNTIME / f"app-{state['token']}.stop").touch()
-    deadline = time.monotonic() + float(os.getenv("VIDEO_WORKER_STOP_TIMEOUT", "30")) + 55
+    deadline = time.monotonic() + _stop_timeout() + 55
     while time.monotonic() < deadline:
         if not current_instance():
             startup_message("Phiên VietDub đã dừng.")
@@ -519,10 +570,30 @@ def stop() -> int | None:
         return stop_instance()
 
 
-def backup() -> None:
+def clean_project_cache(job_id: str | None) -> None:
+    from backend.worker import STORE, prune_project_speech_cache
+
+    if not job_id or not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        raise ValueError("Dùng clean-cache --job cùng mã dự án hiển thị trong URL.")
+    try:
+        result = prune_project_speech_cache(job_id)
+    finally:
+        STORE.close()
+    if result is None:
+        raise RuntimeError("Không tìm thấy dự án hoặc cache đang được một tác vụ sử dụng.")
+    service_logger("startup").log(SUCCESS, "Đã dọn %d tệp cache mồ côi · %.2f MiB.",
+                                   result["removed"], result["bytes"] / 1024**2,
+                                   extra={"component": "Cache"})
+
+
+def backup() -> bool:
     from backend.store import Store
 
-    connection = Store().engine.url
+    store = Store()
+    try:
+        connection = store.engine.url
+    finally:
+        store.close()
     executable_dump = executable("MYSQLDUMP_PATH", "mysqldump")
     if not connection.database or not connection.username or not executable_dump:
         raise RuntimeError("Cần cấu hình MySQL và mysqldump từ MySQL Client. Có thể đặt MYSQLDUMP_PATH trong .env.")
@@ -530,14 +601,23 @@ def backup() -> None:
     name = f"vietdub-{timestamp}-{uuid4().hex[:8]}"
     directory = ROOT / "backups" / f"{name}.partial"
     current_port = None
-    reopen_window = False
+    previous_host = configured_host()
+    previous_mode = None
+    success = True
     try:
         with process_lock("operation.lock"):
-            if not current_instance() and health(int(os.getenv("VIDEO_TRANSLATOR_PORT", "8000"))):
+            running = current_instance()
+            if not running and health(http_url(local_probe_host(previous_host), configured_port())):
                 raise RuntimeError("Dừng Uvicorn đang chạy trực tiếp trước khi sao lưu.")
-            reopen_window = (current_instance() or {}).get("window_status") in {"open", "opening"}
+            if running:
+                previous_host = running.get("host") or DEFAULT_HOST
+                previous_mode = running.get("performance")
             current_port = stop_instance()
-            if any(worker["status"] == "online" for worker in Store().list_workers()):
+            try:
+                workers = store.list_workers()
+            finally:
+                store.close()
+            if any(worker["status"] == "online" for worker in workers):
                 raise RuntimeError("Dừng các worker đang chạy trực tiếp trước khi sao lưu.")
             data = settings_path("VIDEO_TRANSLATOR_DATA", "data")
             if not data.is_dir():
@@ -552,44 +632,45 @@ def backup() -> None:
             with tarfile.open(directory / "media.tar.gz", mode="x:gz") as archive:
                 archive.add(data, arcname="data")
             directory.rename(directory.with_name(name))
-            print(f"Đã sao lưu vào backups/{name}.")
+            service_logger("startup").log(SUCCESS, "Đã sao lưu vào backups/%s.", name, extra={"component": "Sao lưu"})
+    except Exception:
+        service_logger("startup").exception("Sao lưu VietDub thất bại.")
+        success = False
     finally:
         if current_port is not None:
-            start(browser=reopen_window, port=current_port)
+            start(host=previous_host, port=current_port, performance=previous_mode)
+    return success
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("check", "start", "serve", "stop", "backup"))
-    parser.add_argument("token", nargs="?")
-    parser.add_argument("--port", type=int, default=int(os.getenv("VIDEO_TRANSLATOR_PORT", "8000")))
-    parser.add_argument("--no-browser", action="store_true")
+    parser = argparse.ArgumentParser(description="Khởi động VietDub bằng một Console.")
+    parser.add_argument("command", choices=("check", "start", "stop", "backup", "clean-cache"))
+    parser.add_argument("--host", "-Host")
+    parser.add_argument("--port", "-Port")
+    parser.add_argument("--performance", "-Performance")
+    parser.add_argument("--job", help="Mã dự án cho lệnh clean-cache.")
+    parser.add_argument("--no-browser", "-NoBrowser", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     os.chdir(ROOT)
-    if args.command == "serve":
-        configure_log("server")
-        with redirect_stdout(LoggingStream("server", logging.INFO)), redirect_stderr(LoggingStream("server", logging.ERROR)):
-            try:
-                serve(args.token or "", args.port)
-                return 0
-            except Exception:
-                LOGGER.exception("Không thể duy trì phiên VietDub.")
-                return 1
+    os.environ["VIDEO_LOG_CONSOLE"] = "1"
+    os.environ.pop("VIDEO_LOG_RELAY", None)
+    configure_log("startup", console=True)
     try:
         if args.command == "check":
             check_prerequisites()
         elif args.command == "start":
-            start(browser=not args.no_browser, port=args.port)
+            start(host=args.host, port=args.port, performance=args.performance)
         elif args.command == "stop":
             stop()
+        elif args.command == "clean-cache":
+            clean_project_cache(args.job)
         else:
-            backup()
+            return 0 if backup() else 1
+    except (OSError, RuntimeError, ValueError) as error:
+        service_logger("startup").error("%s", error, exc_info=error.__cause__ is not None)
+        return 1
     except Exception:
-        details = redact(traceback.format_exc())
-        try:
-            startup_message(details, error=True)
-        except OSError:
-            print(details, file=sys.stderr, flush=True)
+        service_logger("startup").exception("VietDub không thể hoàn tất lệnh %s.", args.command)
         return 1
     return 0
 

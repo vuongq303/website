@@ -18,7 +18,7 @@ import psutil
 from .bandit_download import check_assets, install_assets
 from .bandit_runtime import ensure_dependencies, missing_dependencies, verify_separation
 from .runtime_logs import redact, service_logger, stream_process_log
-from .system import CREATE_NO_WINDOW, MODELS, ROOT, bandit_assets, stop_subprocess
+from .system import CREATE_NO_WINDOW, MODELS, ROOT, bandit_assets, prepare_child_python, stop_subprocess
 
 
 STATE_DIR = MODELS / "bandit-v2"
@@ -189,10 +189,14 @@ def start():
             return current
         logger = service_logger("bandit-install")
         flags = CREATE_NO_WINDOW | (subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
-        process = subprocess.Popen(
+        command, environment = prepare_child_python(
             [sys.executable, "-m", "backend.bandit_install", "--background"],
+            {**os.environ, "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1", "VIDEO_LOG_RELAY": "1"},
+        )
+        process = subprocess.Popen(
+            command,
             cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env={**os.environ, "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"},
+            env=environment,
             encoding="utf-8", errors="replace", creationflags=flags, start_new_session=os.name != "nt",
         )
         threading.Thread(target=_capture_output, args=(process, logger), name="bandit-log", daemon=True).start()

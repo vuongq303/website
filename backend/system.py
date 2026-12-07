@@ -76,6 +76,22 @@ _STORAGE_LOCATIONS = {
 _dll_directory_handles = []
 
 
+def prepare_child_python(
+    command: list[str], env: dict[str, str] | None = None,
+) -> tuple[list[str], dict[str, str] | None]:
+    """Bypass the Windows venv redirector so subprocess creation flags reach Python."""
+    if os.name != "nt" or not command or os.path.normcase(command[0]) != os.path.normcase(sys.executable):
+        return command, env
+    base = getattr(sys, "_base_executable", None)
+    if not base or os.path.normcase(base) == os.path.normcase(sys.executable):
+        return command, env
+    # The standard multiprocessing launcher uses this marker to keep the
+    # venv's package paths when starting its base interpreter directly.
+    child_env = dict(os.environ if env is None else env)
+    child_env["__PYVENV_LAUNCHER__"] = sys.executable
+    return [base, *command[1:]], child_env
+
+
 def ensure_storage() -> None:
     for location in (ORIGINALS, WORK, OUTPUT, UPLOADS, LOGS):
         location.mkdir(parents=True, exist_ok=True)
@@ -267,10 +283,11 @@ def nvidia_metrics() -> list[dict]:
 def _cuda_device_count() -> int:
     # Keep CUDA contexts and loaded libraries out of the web process.
     script = "from backend.system import cuda_device_count; print(cuda_device_count())"
+    command, environment = prepare_child_python([sys.executable, "-c", script])
     try:
         output = subprocess.check_output(
-            [sys.executable, "-c", script], stderr=subprocess.DEVNULL, text=True, timeout=6,
-            cwd=ROOT, creationflags=CREATE_NO_WINDOW,
+            command, stderr=subprocess.DEVNULL, text=True, timeout=6,
+            cwd=ROOT, env=environment, creationflags=CREATE_NO_WINDOW,
         )
         return int(output.strip())
     except (OSError, subprocess.SubprocessError, ValueError):

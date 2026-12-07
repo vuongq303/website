@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import socket
 import struct
 import subprocess
 import sys
@@ -45,10 +44,20 @@ class Report:
 
 
 def run(command: list[str], timeout: int) -> subprocess.CompletedProcess:
+    environment = None
+    flags = CREATE_NO_WINDOW
+    if os.name == "nt" and command[0] == sys.executable:
+        try:
+            from backend.system import prepare_child_python
+        except ImportError:
+            # Bootstrap diagnostics also run before the project dependencies exist.
+            flags = 0
+        else:
+            command, environment = prepare_child_python(command)
     return subprocess.run(
         command, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True,
         text=True, encoding="utf-8", errors="replace", timeout=timeout,
-        creationflags=CREATE_NO_WINDOW,
+        env=environment, creationflags=flags,
     )
 
 
@@ -177,7 +186,11 @@ def database_check(report: Report) -> None:
         from backend.database_status import check_database
         from backend.store import Store
 
-        state = check_database(Store())
+        store = Store()
+        try:
+            state = check_database(store)
+        finally:
+            store.close()
     except (ImportError, OSError, ValueError, RuntimeError) as error:
         report.show("FAILED", "MySQL và schema", f"Không chạy được kiểm tra cơ sở dữ liệu ({type(error).__name__}).",
                     "Cài thư viện qua install.bat rồi kiểm tra thông tin MySQL trong .env.")
@@ -200,8 +213,10 @@ def configured_executable(setting: str, default: str) -> str | None:
         return None
 
 
-def ffmpeg_checks(report: Report) -> None:
+def ffmpeg_checks(report: Report, *, stopping=lambda: False) -> None:
     for label in ("FFmpeg", "FFprobe"):
+        if stopping():
+            return
         setting = label.upper() + "_PATH"
         binary = configured_executable(setting, label.lower())
         hint = f"Cài FFmpeg đầy đủ hoặc đặt {setting} trong .env, sau đó mở lại CMD."
@@ -215,7 +230,11 @@ def ffmpeg_checks(report: Report) -> None:
             continue
         if label == "FFmpeg":
             try:
+                if stopping():
+                    return
                 filters = run([binary, "-hide_banner", "-filters"], timeout=8)
+                if stopping():
+                    return
                 codecs = run([binary, "-hide_banner", "-encoders"], timeout=8)
                 available = filters.returncode == 0 and codecs.returncode == 0 and all(
                     re.search(rf"\b{option}\b", filters.stdout) for option in ("alimiter", "atempo", "subtitles")
@@ -253,7 +272,7 @@ def gib(value: int) -> str:
     return f"{value / (1024 ** 3):.1f} GiB"
 
 
-def hardware_checks(report: Report) -> None:
+def hardware_checks(report: Report, *, deep: bool = True, stopping=lambda: False) -> None:
     try:
         from backend.system import nvidia_metrics
 
@@ -291,22 +310,27 @@ except Exception as exc:
 result['whisper_cuda'] = cuda_device_count()
 print('VIETDUB_PROBE=' + json.dumps(result))
 """
-    try:
-        outcome = run([sys.executable, "-c", script], timeout=30)
-        line = next(line for line in outcome.stdout.splitlines() if line.startswith("VIETDUB_PROBE="))
-        result = json.loads(line.partition("=")[2])
-    except (OSError, subprocess.TimeoutExpired, ValueError, StopIteration):
-        result = {}
-    if result.get("torch"):
-        report.show("PASS", "PyTorch", f"PyTorch {result['torch']} đã import và thực hiện phép tính tensor trên CPU.")
+    if devices or deep:
+        if stopping():
+            return
+        try:
+            outcome = run([sys.executable, "-c", script], timeout=30)
+            line = next(line for line in outcome.stdout.splitlines() if line.startswith("VIETDUB_PROBE="))
+            result = json.loads(line.partition("=")[2])
+        except (OSError, subprocess.TimeoutExpired, ValueError, StopIteration):
+            result = {}
+        if result.get("torch"):
+            report.show("PASS", "PyTorch", f"PyTorch {result['torch']} đã import và thực hiện phép tính tensor trên CPU.")
+        else:
+            report.show("WARNING", "PyTorch", "Không import hoặc chạy được PyTorch trong venv.",
+                        "Chạy install.bat. Trên Windows kiểm tra bản x64 và Microsoft Visual C++ Redistributable.")
+        if result.get("torch_cuda") and result.get("whisper_cuda"):
+            report.show("PASS", "CUDA", f"PyTorch CUDA {result['build']} và CTranslate2 nhận thiết bị CUDA.")
+        else:
+            report.show("WARNING", "CUDA", "Cả PyTorch và CTranslate2 chưa cùng xác nhận CUDA hoạt động.",
+                        "Dùng CPU hoặc kiểm tra driver, bản PyTorch CUDA và CUDA_DLL_DIRS trong .env.")
     else:
-        report.show("WARNING", "PyTorch", "Không import hoặc chạy được PyTorch trong venv.",
-                    "Chạy install.bat. Trên Windows kiểm tra bản x64 và Microsoft Visual C++ Redistributable.")
-    if result.get("torch_cuda") and result.get("whisper_cuda"):
-        report.show("PASS", "CUDA", f"PyTorch CUDA {result['build']} và CTranslate2 nhận thiết bị CUDA.")
-    else:
-        report.show("WARNING", "CUDA", "Cả PyTorch và CTranslate2 chưa cùng xác nhận CUDA hoạt động.",
-                    "Dùng CPU hoặc kiểm tra driver, bản PyTorch CUDA và CUDA_DLL_DIRS trong .env.")
+        report.show("WARNING", "CUDA", "Không phát hiện thiết bị NVIDIA. Dùng chế độ CPU.")
 
     try:
         import psutil
@@ -391,39 +415,45 @@ def storage_checks(report: Report) -> None:
         )
 
 
-def port_check(report: Report, port: int) -> None:
+def port_check(report: Report, port: int | None, host: str | None = None) -> None:
+    try:
+        from backend.web_address import configured_host, configured_port
+        from tools.desktop import current_instance, listen_on
+
+        host, port = configured_host(host), configured_port(port)
+    except (ImportError, OSError, ValueError) as error:
+        report.show("FAILED", "Cổng Web Server", f"Không đọc được host và cổng ({type(error).__name__}).",
+                    "Kiểm tra VIDEO_TRANSLATOR_HOST và VIDEO_TRANSLATOR_PORT trong .env.")
+        return
     label = f"Cổng {port}"
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
-            if os.name == "nt":
-                server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            server.bind(("127.0.0.1", port))
-    except OSError:
+        with listen_on(host, port):
+            pass
+    except (OSError, RuntimeError):
         try:
-            from tools.desktop import current_instance
-
             local = current_instance()
         except (ImportError, OSError, RuntimeError, ValueError):
             local = None
-        if local and local.get("port") == port:
+        if local and local.get("port") == port and local.get("host", "127.0.0.1") == host:
             report.show("WARNING", label, "Cổng đang được phiên VietDub hiện tại sử dụng.",
                         "Mở website đang chạy hoặc dùng stop.bat trước khi mở phiên mới.")
         else:
-            report.show("FAILED", label, "Không thể lắng nghe trên địa chỉ loopback. Cổng đang bận hoặc bị hệ thống giữ.",
-                        f"Kiểm tra bằng netstat -ano | findstr :{port} rồi dừng đúng ứng dụng đang sử dụng cổng.")
+            report.show("FAILED", label, f"Không thể lắng nghe tại {host}. Cổng đang bận hoặc địa chỉ chưa hợp lệ.",
+                        "Đặt host hoặc cổng khác trong .env rồi thử lại.")
     else:
-        report.show("PASS", label, "Có thể lắng nghe trên 127.0.0.1.")
+        report.show("PASS", label, f"Có thể lắng nghe tại {host}.")
 
 
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     command = argparse.ArgumentParser(description="Kiểm tra cài đặt VietDub và hiển thị PASS, WARNING hoặc FAILED.")
-    command.add_argument("--port", type=int, default=8000, help="Cổng web server cần kiểm tra, mặc định 8000.")
+    command.add_argument("--host", help="Địa chỉ Web Server cần kiểm tra.")
+    command.add_argument("--port", type=int, help="Cổng Web Server cần kiểm tra.")
     command.add_argument("--no-pause", action="store_true", help="Cho phép tệp BAT thoát ngay khi kiểm tra xong.")
     command.add_argument("--current-python", action="store_true", help=argparse.SUPPRESS)
     args = command.parse_args()
-    if not 1 <= args.port <= 65535:
+    if args.port is not None and not 1 <= args.port <= 65535:
         command.error("Cổng phải nằm trong khoảng 1–65535.")
 
     venv_error = False
@@ -448,7 +478,7 @@ def main() -> int:
     model_checks(report)
     hardware_checks(report)
     storage_checks(report)
-    port_check(report, args.port)
+    port_check(report, args.port, args.host)
     return report.finish()
 
 

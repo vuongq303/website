@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import date
+from functools import lru_cache
 import importlib.util
 import json
+from pathlib import Path
 import re
 import sys
 import unicodedata
-from functools import lru_cache
-from pathlib import Path
 
 VIENEU_VERSION = "3.8.7"
 VIENEU_MODEL_REPO = "pnnbao-ump/VieNeu-TTS-v3-Turbo"
@@ -21,6 +22,12 @@ VIENEU_CODEC_FILES = (
     "moss_audio_tokenizer_decode_full.onnx", "moss_audio_tokenizer_decode_shared.data",
 )
 VIENEU_SAMPLE_RATE = 48_000
+
+
+class VieNeuError(RuntimeError):
+    """An error from the native models while generating audio."""
+
+
 _VOICE_DATA = Path("assets") / "voices_v3_turbo.json"
 # Published voice descriptors from the pinned SDK's voices_v3_turbo.json.
 _OFFICIAL_PRESETS = (
@@ -54,25 +61,27 @@ _REGIONS = {"Bắc": "Miền Bắc", "Trung": "Miền Trung", "Nam": "Miền Nam
 _STYLES = {"tu_nhien": "Tự nhiên", "doc_truyen": "Kể chuyện", "tin_tuc": "Tin tức"}
 VIENEU_EMOTIONS = {"laugh": "Cười", "sigh": "Thở dài", "throat-clear": "Hắng giọng"}
 _CUES = re.compile(r"\[(cười|thở dài|hắng giọng)\]", re.IGNORECASE)
+_SUBTITLE_TAGS = re.compile(r"</?(?:i|b|u)>", re.IGNORECASE)
 _CONTROLS = str.maketrans({"\u200b": None, "\u2060": None, "\ufeff": None, "\u00a0": " "})
 _DIGITS = ("không", "một", "hai", "ba", "bốn", "năm", "sáu", "bảy", "tám", "chín")
 _CLOCK = re.compile(r"(?<![\w:/])([01]?[0-9]|2[0-3]):([0-5][0-9])(?![\w:/])")
+_DATE = re.compile(r"\b(ngày)[ \t]+([0-9]{1,2})/([0-9]{1,2})/([0-9]{4})(?![\w/])", re.IGNORECASE)
 _DEGREES = re.compile(
     r"(?<![\w.,+−-])([+−-]?)([0-9]{1,3})(?:[.,]([0-9]{1,2}))?[ \t]*°[ \t]*([CF])\b", re.IGNORECASE,
 )
 
 
-def _small_number(value: int) -> str:
+def _small_number(value: int, *, pad_hundreds: bool = False) -> str:
     hundreds, rest = divmod(value, 100)
     tens, units = divmod(rest, 10)
     words = []
-    if hundreds:
+    if hundreds or pad_hundreds:
         words.extend((_DIGITS[hundreds], "trăm"))
     if tens == 1:
         words.append("mười")
     elif tens > 1:
         words.extend((_DIGITS[tens], "mươi"))
-    elif hundreds and units:
+    elif (hundreds or pad_hundreds) and units:
         words.append("lẻ")
     if units or not words:
         if tens > 1 and units == 1:
@@ -82,6 +91,30 @@ def _small_number(value: int) -> str:
         else:
             words.append(_DIGITS[units])
     return " ".join(words)
+
+
+def _speak_date(match: re.Match) -> str:
+    day, month, year = map(int, match.groups()[1:])
+    try:
+        date(year, month, day)
+    except ValueError:
+        return match[0]
+    thousands, rest = divmod(year, 1_000)
+    spoken_year = f"{_DIGITS[thousands]} nghìn" if thousands else ""
+    if rest:
+        spoken_year = f"{spoken_year} {_small_number(rest, pad_hundreds=bool(thousands))}".strip()
+    return f"{match[1]} {_small_number(day)} tháng {_small_number(month)} năm {spoken_year}"
+
+
+def normalize_spoken_dates(text: str) -> str:
+    """Expand contextual day/month/year dates for synthesis and cache identity."""
+    return _DATE.sub(_speak_date, text)
+
+
+def spoken_date_identity(text: str) -> str | None:
+    text = _SUBTITLE_TAGS.sub("", unicodedata.normalize("NFC", text).translate(_CONTROLS))
+    spoken = normalize_spoken_dates(text)
+    return spoken if spoken != text else None
 
 
 def _speak_clock(match: re.Match) -> str:
@@ -105,12 +138,12 @@ def spoken_text(value: str, *, support_cues: bool = False) -> str:
     """Keep sentence boundaries and punctuation while removing subtitle formatting."""
     text = unicodedata.normalize("NFC", value).translate(_CONTROLS)
     text = text.replace("\r\n", "\n").replace("\r", "\n").replace("…", "...")
-    text = re.sub(r"</?(?:i|b|u)>", "", text, flags=re.IGNORECASE)
+    text = _SUBTITLE_TAGS.sub("", text)
     if support_cues:
         text = _CUES.sub(lambda match: f"[{match[1].lower()}]", text)
     else:
         text = _CUES.sub("", text)
-    text = _CLOCK.sub(_speak_clock, text)
+    text = _CLOCK.sub(_speak_clock, normalize_spoken_dates(text))
     text = _DEGREES.sub(_speak_degrees, text.replace("℃", "°C").replace("℉", "°F"))
     text = re.sub(r"[\t ]+", " ", text)
     text = re.sub(r" *\n *", "\n", text)
@@ -203,7 +236,7 @@ def vieneu_voices(directory: Path | None, *, include_downloadable: bool = False)
 class VieNeuPresets:
     """The pinned SDK's ONNX engine with explicit local graph and codec paths."""
 
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, threads: int = 0):
         import onnxruntime as ort
         from vieneu._v3_turbo_engine.onnx_runtime_lite import OnnxV3LiteEngine
 
@@ -217,6 +250,7 @@ class VieNeuPresets:
             checkpoint_path=str(directory),
             onnx_dir=str(directory / "onnx_update"),
             codec_dir=str(directory / "codec"),
+            threads=threads,
         )
         self.presets = {_preset_id(name): value for name, value in _presets()[0].items()}
 
@@ -235,7 +269,10 @@ class VieNeuPresets:
         for chunk in chunks:
             if check:
                 check()
-            audio.append(self.engine.infer(text=chunk, speaker_emb=embedding, ref_codes=codes))
+            try:
+                audio.append(self.engine.infer(text=chunk, speaker_emb=embedding, ref_codes=codes))
+            except Exception as error:
+                raise VieNeuError("Lỗi suy luận từ mô hình VieNeu cục bộ.") from error
         if not audio:
             return np.empty(0, dtype=np.float32)
         return join_audio_chunks(audio, VIENEU_SAMPLE_RATE, silence_ps=gaps_to_silence(gaps))

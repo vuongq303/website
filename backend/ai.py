@@ -20,13 +20,14 @@ from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
+from .model_manager import TTS_MODELS, asset_stamp, inference_threads, performance_mode
 from .system import (
     CREATE_NO_WINDOW, MODELS, ROOT, cuda_device_count, executable, model_reference,
-    ollama_opener, ollama_url, prepare_cuda_dlls, resolve_local_path, stop_subprocess,
+    ollama_opener, ollama_url, prepare_child_python, prepare_cuda_dlls, resolve_local_path, stop_subprocess,
 )
 from .tts_models import (
-    VIENEU_EMOTIONS, VIENEU_SAMPLE_RATE, VIENEU_VERSION, VieNeuPresets, spoken_text, vieneu_available, vieneu_files,
-    vieneu_voices,
+    VIENEU_EMOTIONS, VIENEU_SAMPLE_RATE, VIENEU_VERSION, VieNeuError, VieNeuPresets, spoken_text, vieneu_available,
+    vieneu_files, vieneu_voices,
 )
 
 
@@ -327,8 +328,8 @@ class VietnameseTTS:
         self.vieneu_dir = self._voice_directory(
             vieneu_dir or os.getenv("VIENEU_MODEL_DIR") or MODELS / "vieneu-v3-turbo"
         )
-        self._piper_models = {}
-        self._vieneu = None
+        self._models = TTS_MODELS
+        self._loaded_keys = set()
         self._cache_keys = {}
 
     @staticmethod
@@ -583,31 +584,33 @@ class VietnameseTTS:
                     self._synthesize_piper(text, *selected, original, rate)
                 else:
                     self._synthesize_espeak(text, espeak_voice, original, rate, check)
+                if check:
+                    check()
+                sample_rate, frames = self._wave_info(original)
+                adjusted_rate = rate if use_vieneu else 1.0
+                if not math.isclose(pitch, 0.0, abs_tol=0.0001) or not math.isclose(adjusted_rate, 1.0):
+                    shifted = Path(directory) / "shifted.wav"
+                    self._adjust_voice(original, shifted, sample_rate, pitch, adjusted_rate, check)
+                    sample_rate, frames = self._wave_info(shifted)
+                    original = shifted
+                if check:
+                    check()
+                original.replace(target)
             except (AIError, OSError) as error:
+                self._models.record(voice, time.monotonic() - started, None)
                 _LOGGER.warning("Tổng hợp giọng %s (%s) thất bại (%s)", voice, provider, type(error).__name__)
                 raise
-            if check:
-                check()
-
-            sample_rate = self._wave_rate(original)
-            adjusted_rate = rate if use_vieneu else 1.0
-            if not math.isclose(pitch, 0.0, abs_tol=0.0001) or not math.isclose(adjusted_rate, 1.0):
-                shifted = Path(directory) / "shifted.wav"
-                self._adjust_voice(original, shifted, sample_rate, pitch, adjusted_rate, check)
-                self._wave_rate(shifted)
-                original = shifted
-            if check:
-                check()
-            original.replace(target)
-        _LOGGER.info("Tổng hợp giọng %s (%s) hoàn tất sau %.2f giây", voice, provider, time.monotonic() - started)
+        elapsed = time.monotonic() - started
+        self._models.record(voice, elapsed, frames / sample_rate)
+        _LOGGER.debug("Tổng hợp giọng %s (%s) hoàn tất sau %.2f giây", voice, provider, elapsed)
 
     @staticmethod
-    def _wave_rate(path: Path) -> int:
+    def _wave_info(path: Path) -> tuple[int, int]:
         try:
             with wave.open(str(path), "rb") as audio:
                 if not audio.getnframes() or audio.getnchannels() != 1 or audio.getsampwidth() != 2:
                     raise wave.Error("Giọng đọc phải là WAV PCM16 mono có mẫu âm thanh.")
-                return audio.getframerate()
+                return audio.getframerate(), audio.getnframes()
         except (OSError, EOFError, wave.Error) as error:
             raise AIError("Bộ tổng hợp giọng nói tạo tệp WAV không hợp lệ.") from error
 
@@ -619,33 +622,84 @@ class VietnameseTTS:
         try:
             import onnxruntime as ort
             from piper_tts import PiperVoice, SynthesisConfig
+            from piper_tts.config import PiperConfig
 
-            if voice not in self._piper_models:
+            paths = self._piper_files(voice)
+            stamps = asset_stamp(paths)
+            threads = inference_threads()
+            key = ("piper", stamps, performance_mode(), threads)
+            estimated = 2 * sum(item[1] for item in stamps) + 64 * 1024**2
+            self._loaded_keys.add(key)
+
+            def load(want_cuda):
+                want_cuda = want_cuda and self._models.allow_cuda()
+                options = ort.SessionOptions()
+                options.intra_op_num_threads = threads
+                options.inter_op_num_threads = 1
+                options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+                providers = ["CPUExecutionProvider"]
+                if want_cuda:
+                    prepare_cuda_dlls()
+                    if hasattr(ort, "preload_dlls"):
+                        ort.preload_dlls()
+                    providers.insert(0, ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"}))
                 ort.disable_telemetry_events()
-                self._piper_models[voice] = PiperVoice.load(self.voice_dir / f"{voice}.onnx")
-            model = self._piper_models[voice]
-            config = SynthesisConfig(
-                speaker_id=speaker, length_scale=model.config.length_scale / rate, sentence_silence=0.14, volume=0.90,
-            )
-            with wave.open(str(output), "wb") as wav_file:
-                model.synthesize_wav(text, wav_file, syn_config=config)
+                with paths[1].open(encoding="utf-8") as handle:
+                    config = PiperConfig.from_dict(json.load(handle))
+                session = ort.InferenceSession(str(paths[0]), sess_options=options, providers=providers)
+                device = "cuda" if "CUDAExecutionProvider" in session.get_providers() else "cpu"
+                if want_cuda and device == "cpu":
+                    self._models.disable_cuda()
+                    _LOGGER.warning("CUDA Piper không khởi tạo được. Dùng cùng mô hình trên CPU.")
+                return PiperVoice(session=session, config=config), device
+
+            while True:
+                want_cuda = self._models.allow_cuda() and "CUDAExecutionProvider" in ort.get_available_providers()
+                loaded = None
+                try:
+                    with self._models.use(key, voice, estimated, lambda: load(want_cuda)) as loaded:
+                        config = SynthesisConfig(
+                            speaker_id=speaker, length_scale=loaded.value.config.length_scale / rate,
+                            sentence_silence=0.14, volume=0.90,
+                        )
+                        with wave.open(str(output), "wb") as wav_file:
+                            loaded.value.synthesize_wav(text, wav_file, syn_config=config)
+                    return
+                except Exception as error:
+                    if not want_cuda or (loaded is not None and loaded.device != "cuda") or not Transcriber._is_cuda_error(error):
+                        raise
+                    self._models.disable_cuda(key)
+                    loaded = None
+                    _LOGGER.warning("CUDA Piper gặp lỗi (%s). Thử lại cùng trọng số trên CPU.", type(error).__name__)
         except Exception as error:
             raise AIError(f"Piper không thể tạo giọng {voice}: {error}") from error
 
     def _synthesize_vieneu(self, text: str, voice: str, output: Path, check: Check | None) -> None:
         if not vieneu_available(self.vieneu_dir):
             raise AIError("Thiếu VieNeu v3 Turbo cục bộ. Hãy tải mô hình và bộ giải mã từ download_models.bat.")
-        if self._vieneu is None:
-            try:
-                self._vieneu = VieNeuPresets(self.vieneu_dir)
-            except (ImportError, OSError, RuntimeError, ValueError, KeyError) as error:
-                raise AIError(f"VieNeu không nạp được mô hình cục bộ: {error}") from error
-        if voice not in self._vieneu.presets:
-            raise AIError(f"Không tìm thấy giọng VieNeu đã chọn: {voice}.")
         import numpy as np
 
+        threads = inference_threads()
+
+        def load():
+            try:
+                return VieNeuPresets(self.vieneu_dir, threads=threads), "cpu"
+            except Exception as error:
+                raise AIError("Không thể nạp mô hình VieNeu và bộ giải mã cục bộ. Kiểm tra phiên bản và tệp mô hình.") from error
+
         try:
-            audio = np.asarray(self._vieneu.generate(text, voice, check), dtype=np.float32)
+            stamps = asset_stamp(vieneu_files(self.vieneu_dir))
+            key = ("vieneu", stamps, threads)
+            self._loaded_keys.add(key)
+            estimated = 3 * sum(item[1] for item in stamps) + 128 * 1024**2
+            with self._models.use(key, "VieNeu v3 Turbo", estimated, load) as loaded:
+                if voice not in loaded.value.presets:
+                    raise AIError(f"Không tìm thấy giọng VieNeu đã chọn: {voice}.")
+                try:
+                    audio = np.asarray(loaded.value.generate(text, voice, check), dtype=np.float32)
+                except VieNeuError as error:
+                    raise AIError(str(error)) from error
             if audio.ndim != 1 or not audio.size or not np.isfinite(audio).all():
                 raise ValueError("VieNeu tạo tín hiệu âm thanh không hợp lệ.")
             peak = float(np.max(np.abs(audio)))
@@ -688,9 +742,13 @@ class VietnameseTTS:
         self._run(command, "FFmpeg", check=check)
 
     def close(self) -> None:
-        self._vieneu = None
-        self._piper_models.clear()
+        for key in self._loaded_keys:
+            self._models.discard(key)
+        self._loaded_keys.clear()
         self._cache_keys.clear()
+
+    def performance(self) -> dict:
+        return self._models.snapshot()
 
     @staticmethod
     def _run(
@@ -700,6 +758,7 @@ class VietnameseTTS:
     ) -> None:
         if check:
             check()
+        command, environment = prepare_child_python(command, environment)
         deadline = time.monotonic() + timeout
         try:
             process = subprocess.Popen(

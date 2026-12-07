@@ -1,18 +1,20 @@
 import { eventFeed } from './common.js';
 import { request } from './http.js';
 import { initializeTimeline } from './timeline.js';
+import { projectStatus } from './project_status.js';
 
 const root = document.querySelector('[data-project-feed]');
 const id = root.dataset.projectFeed;
 const error = root.querySelector('[data-project-error]');
+const updateStatus = projectStatus(root.querySelector('[data-project-status]'));
 let timeline;
 let workspace;
 let signature;
 let latestJob;
 const timelineMemory = { selected: new Set(), expanded: new Set(), audioResults: new Map() };
-let preserveLogs = false;
 let busy = false;
 const previousLevels = new Map();
+const observedVideos = new WeakSet();
 
 function initializeWorkspace() {
   const next = root.querySelector('[data-workspace]');
@@ -22,18 +24,17 @@ function initializeWorkspace() {
   timeline = initializeTimeline(workspace.querySelector('[data-timeline]'), timelineMemory);
   const video = workspace.querySelector('[data-source-video]');
   const showVideoError = () => { workspace.querySelector('[data-video-error]').hidden = false; };
-  video?.addEventListener('error', showVideoError, { once: true });
+  if (video && !observedVideos.has(video)) {
+    observedVideos.add(video);
+    video.addEventListener('error', showVideoError, { once: true });
+  }
   if (video?.error) showVideoError();
 }
 
-function refreshStatus() {
-  preserveLogs = root.querySelector('[data-status-logs]')?.open || false;
-  window.htmx?.trigger(document.body, 'status-changed');
-}
-
 function receive(job) {
+  if (latestJob && Date.parse(job.updated_at) < Date.parse(latestJob.updated_at)) return;
   latestJob = job;
-  refreshStatus();
+  updateStatus(job, busy);
   const next = JSON.stringify([job.state, Object.keys(job.files || {}).sort().join(','), job.metadata?.width || '', job.metadata?.audio_tracks?.length || 0]);
   if (signature === next || timeline?.isDirty()) return;
   signature = next;
@@ -44,11 +45,7 @@ root.addEventListener('timeline:idle', () => {
   if (latestJob) receive(latestJob);
 });
 
-document.addEventListener('htmx:afterSwap', () => {
-  initializeWorkspace();
-  const logs = root.querySelector('[data-status-logs]');
-  if (logs && preserveLogs) logs.open = true;
-});
+document.addEventListener('htmx:afterSwap', initializeWorkspace);
 
 initializeWorkspace();
 signature = JSON.stringify([workspace.dataset.state, workspace.dataset.files, Number(workspace.dataset.width) || '', Number(workspace.dataset.tracks)]);
@@ -75,6 +72,7 @@ async function submitAction(action, { body, button, save = false } = {}) {
   } finally {
     busy = false;
     if (button) button.disabled = false;
+    if (latestJob) updateStatus(latestJob);
   }
 }
 

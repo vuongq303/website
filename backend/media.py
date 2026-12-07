@@ -23,7 +23,10 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from .runtime_logs import redact
-from .system import CREATE_NO_WINDOW, ROOT, bandit_assets, bandit_status, executable, prepare_cuda_dlls, stop_subprocess
+from .system import (
+    CREATE_NO_WINDOW, ROOT, bandit_assets, bandit_status, executable,
+    prepare_child_python, prepare_cuda_dlls, stop_subprocess,
+)
 
 Check = Callable[[], None]
 Progress = Callable[[float], None]
@@ -61,6 +64,7 @@ def _run(
 ) -> None:
     if check:
         check()
+    command, environment = prepare_child_python(command)
     messages: queue.Queue[str | None] = queue.Queue(maxsize=256)
     diagnostics: list[str] = []
     program = Path(command[0]).name
@@ -69,7 +73,7 @@ def _run(
         proc = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
-            cwd=cwd, creationflags=CREATE_NO_WINDOW,
+            cwd=cwd, env=environment, creationflags=CREATE_NO_WINDOW,
         )
     except OSError as exc:
         detail = redact(exc)
@@ -343,6 +347,15 @@ def _named_stems(tracks: list[dict], selected: dict, overrides: dict | None) -> 
     return separated
 
 
+def existing_stem_tracks(tracks: list[dict], selected: dict, *, mode: str,
+                         stem_streams: dict | None = None) -> dict[str, int] | None:
+    """Return a complete labeled-track plan without extracting source audio."""
+    if mode == "none":
+        return None
+    named = _named_stems(tracks, selected, stem_streams)
+    return named if mode != "bandit" and len(named) == len(STEMS) else None
+
+
 def _bandit_assets() -> tuple[Path, Path]:
     source, model = bandit_assets()
     status = bandit_status()
@@ -363,7 +376,9 @@ def separation_cache_identity(info, stream=None, mode="auto", stem_streams=None)
     if mode in {"none", "tracks"}:
         return None
     tracks = info["audio_tracks"]
-    if mode != "bandit" and len(_named_stems(tracks, select_audio_track(tracks, stream), stem_streams)) == len(STEMS):
+    if mode != "bandit" and existing_stem_tracks(
+        tracks, select_audio_track(tracks, stream), mode=mode, stem_streams=stem_streams,
+    ):
         return None
     from .bandit_download import BANDIT_CHECKPOINT_MD5, BANDIT_SOURCE_REVISION
 
@@ -420,8 +435,8 @@ def separate(
         _silent_track(outputs["effects"], length, check, progress)
         return outputs
 
-    named = _named_stems(tracks, selected, stem_streams)
-    if mode != "bandit" and len(named) == len(STEMS):
+    named = existing_stem_tracks(tracks, selected, mode=mode, stem_streams=stem_streams)
+    if named:
         _LOGGER.info("Tách các đường thoại, nhạc và hiệu ứng đã có cho video dài %.2f giây.", length)
         for position, (stem, output) in enumerate(outputs.items()):
             def report(value: float, offset: int = position) -> None:

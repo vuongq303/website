@@ -1,11 +1,11 @@
 {% from 'macros.html' import icon, state, stamp %}
 {% set view = view|default('projects') %}
 {% set listing = jobs[:5] if view == 'dashboard' else ((jobs|selectattr('state','in',('queued','running','paused'))|list) if view == 'queue' else ((jobs|selectattr('files.output')|list) if view == 'exports' else jobs)) %}
-<div id="job-list" hx-get="/fragments/jobs?view={{ view }}" hx-trigger="jobs-changed from:body" hx-swap="outerHTML">
+<div id="job-list" data-list-view="{{ view }}" hx-get="/fragments/jobs?view={{ view }}" hx-trigger="jobs-changed from:body" hx-swap="outerHTML">
   {% if listing %}
     <ul class="jobs-list">
       {% for job in listing %}
-        <li class="job-line">
+        <li class="job-line" data-job-row="{{ job.id }}" data-job-state="{{ job.state }}" data-job-name="{{ job.name }}" data-job-created="{{ job.created_at or '' }}" data-job-position="{{ job.queue_position or '' }}">
           <a href="/projects/{{ job.id }}">
             <span class="recent-icon">{{ icon('film',18) }}</span>
             <span class="recent-name"><strong title="{{ job.name }}">{{ job.name }}</strong><small>{{ stamp(job.created_at) }}{% if job.queue_position %} · Hàng đợi {{ job.queue_position }}{% endif %}</small></span>
@@ -14,7 +14,7 @@
           {% if view == 'exports' %}
             <div class="job-downloads">
               {% for key, label in [('output','Video'),('srt','SRT'),('vtt','VTT'),('ass','ASS')] %}
-                {% if job.files[key] %}<a class="button quiet compact" href="{{ job.files[key] }}?download=1">{{ icon('download',15) }} {{ label }}</a>{% endif %}
+                {% if job.files[key] %}<a class="button quiet compact" data-job-file="{{ job.files[key] }}" href="{{ job.files[key] }}?download=1">{{ icon('download',15) }} {{ label }}</a>{% endif %}
               {% endfor %}
             </div>
           {% elif view == 'queue' %}

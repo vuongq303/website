@@ -11,7 +11,7 @@
       {{ heading('film','Video nguồn') }}
       <div class="video-frame">
         {% if job.files.source %}
-          <video src="{{ job.files.source }}" controls preload="metadata" aria-label="Video nguồn" data-source-video></video>
+          <video id="source-video" hx-preserve src="{{ job.files.source }}" controls preload="metadata" aria-label="Video nguồn" data-source-video></video>
         {% else %}
           <div class="missing-video">{{ icon('film',35) }}<p>{{ 'Chưa có video để xem trước.' if job.state in ('failed','cancelled') else 'Máy chủ đang kiểm tra định dạng và đường âm thanh.' }}</p></div>
         {% endif %}

@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import time
 
 from . import media, speech_context
 from .ai import AIError, OllamaClient, Transcriber, VietnameseTTS
+from .tts_models import spoken_date_identity
 
 
 Report = Callable[..., None]
@@ -28,6 +30,9 @@ DIARIZATION_OVERLAP = 20
 TRANSLATION_BATCH_SIZE = 24
 MAX_SYNC_TEMPO = 1.15
 CACHE_VERSION = 2
+LOGGER = logging.getLogger(__name__)
+_CACHE_DIRECTORY = re.compile(r"[0-9a-f]{24}")
+_TEMPORARY_SPEECH = re.compile(r"(?:[0-9a-f]{24}|group-[0-9a-f]{24}-[0-9]+|timed-[0-9a-f]{24})\.wav")
 STAGES = (
     "probe", "extract", "separate", "transcribe", "diarize", "translate",
     "synthesize", "synchronize", "mix", "subtitles", "export",
@@ -61,6 +66,55 @@ def write_json(path: Path, value: dict | list) -> None:
         temporary = Path(directory) / path.name
         temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
         temporary.replace(path)
+
+
+def prune_unused_speech_cache(work: Path, *, minimum_age: float = 86400) -> dict[str, int]:
+    """Remove old unreferenced generated audio while the caller holds the job lock."""
+    stats = {"removed": 0, "bytes": 0}
+    root = work / "speech"
+    if work.is_symlink() or root.is_symlink() or not root.is_dir():
+        return stats
+    cutoff = time.time() - max(0, minimum_age)
+    for stems in root.iterdir():
+        if stems.is_symlink() or not stems.is_dir() or not _CACHE_DIRECTORY.fullmatch(stems.name):
+            continue
+        for cache in stems.iterdir():
+            if cache.is_symlink() or not cache.is_dir() or not _CACHE_DIRECTORY.fullmatch(cache.name):
+                continue
+            entries = list(cache.iterdir())
+            referenced = set()
+            try:
+                for record in entries:
+                    if record.suffix != ".json" or not record.name.startswith(("cue-", "clips-")):
+                        continue
+                    if record.is_symlink() or not record.is_file():
+                        raise ValueError("Invalid speech receipt")
+                    data = read_json(record)
+                    clips = data.get("clips") if record.name.startswith("clips-") else [data]
+                    if not isinstance(clips, list):
+                        raise ValueError("Invalid speech receipt")
+                    for clip in clips:
+                        name = clip["path"]
+                        if not isinstance(name, str) or not _TEMPORARY_SPEECH.fullmatch(name):
+                            raise ValueError("Invalid speech receipt")
+                        referenced.add(name)
+            except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                # Leave a cache with incomplete references intact for recovery.
+                continue
+            for entry in entries:
+                if entry.name in referenced or not _TEMPORARY_SPEECH.fullmatch(entry.name):
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_file():
+                        continue
+                    stat = entry.stat()
+                    if stat.st_mtime <= cutoff:
+                        entry.unlink()
+                        stats["removed"] += 1
+                        stats["bytes"] += stat.st_size
+                except FileNotFoundError:
+                    continue
+    return stats
 
 
 def _digest(value) -> str:
@@ -462,6 +516,8 @@ def _speech_clip(text: str, cue: speech_context.Cue, provider: str,
     inputs = [speech_context.SPEECH_REVISION, provider, text, cue.voice, cue.rate, cue.pitch]
     if cue.emotion:
         inputs.append(cue.emotion)
+    if spoken_date := spoken_date_identity(text):
+        inputs.extend(("spoken-date", spoken_date))
     path = cache / f"{_digest(inputs)}.wav"
     if not path.exists():
         with tempfile.TemporaryDirectory(prefix=".speech-", dir=cache) as directory:
@@ -537,12 +593,14 @@ def _speech_cues(timeline: dict, lines: list[dict], options: dict, catalog: list
 
 
 def _cue_path(cache: Path, cue: speech_context.Cue, line: dict, provider: str, timing: str) -> Path:
-    signature = _digest([
+    inputs = [
         SPEECH_RENDER_REVISION, timing, MAX_SYNC_TEMPO, str(line["id"]), cue.speaker, line.get("text"),
         bool(line.get("translation_edited")), cue.text, cue.voice, provider, cue.rate, cue.pitch,
         cue.emotion, round(cue.end - cue.start, 6),
-    ])
-    return cache / f"cue-{signature}.json"
+    ]
+    if spoken_date := spoken_date_identity(cue.text):
+        inputs.extend(("spoken-date", spoken_date))
+    return cache / f"cue-{_digest(inputs)}.json"
 
 
 def _read_cue(cache: Path, record: Path) -> dict | None:
@@ -658,6 +716,16 @@ def _prepare_voices(tts: VietnameseTTS, cues: list[speech_context.Cue], check: C
     return providers
 
 
+def log_tts_metrics(tts: VietnameseTTS) -> None:
+    data = tts.performance()
+    if data["utterances"] or data["voices_failed"]:
+        LOGGER.info("TTS %s (%s) · tải %s lần trong %.2f giây · dùng lại mô hình %.1f%% · "
+                    "tạo %.2f giây âm thanh trong %.2f giây (%.2fx) · %s giọng thành công, %s giọng lỗi.",
+                    data["model"], data["device"], data["model_loads"], data["model_load_seconds"],
+                    100 * (data["model_cache_hit_ratio"] or 0), data["audio_seconds"], data["generation_seconds"],
+                    data["audio_per_wall_second"] or 0, data["voices_succeeded"], data["voices_failed"])
+
+
 def _fill_speech_cues(timeline: dict, lines: list[dict], cues: list[speech_context.Cue],
                       tts: VietnameseTTS, providers: dict[str, str], cache: Path, timing: str,
                       check: Check, on_ready=None) -> dict[int, dict]:
@@ -665,8 +733,12 @@ def _fill_speech_cues(timeline: dict, lines: list[dict], cues: list[speech_conte
     ready = {index: entry for index, path in files.items() if (entry := _read_cue(cache, path))}
     missing = [cue for cue in cues if cue.index not in ready]
     if not missing:
+        if cues:
+            LOGGER.info("Cache giọng đọc · %s/%s đoạn được dùng lại (100%%).", len(cues), len(cues))
         return ready
 
+    started = time.monotonic()
+    rendered_seconds = 0.0
     try:
         client = OllamaClient() if timeline["language"] not in {"vi", "vie"} else None
     except AIError:
@@ -693,6 +765,7 @@ def _fill_speech_cues(timeline: dict, lines: list[dict], cues: list[speech_conte
                             path, seconds, spoken = candidate, candidate_seconds, shortened
 
                 path, seconds = _fit_reading(cue, path, seconds, cache, check)
+                rendered_seconds += seconds
                 entry = {"path": path.name, "duration": seconds, "spoken_translation": spoken}
                 check()
                 write_json(files[cue.index], entry)
@@ -702,6 +775,12 @@ def _fill_speech_cues(timeline: dict, lines: list[dict], cues: list[speech_conte
     finally:
         if client is not None:
             client.close()
+    elapsed = max(time.monotonic() - started, 0.001)
+    hits = len(cues) - len(missing)
+    LOGGER.info("Cache giọng đọc · %s/%s đoạn được dùng lại (%.1f%%). "
+                "Chuẩn bị %s đoạn mới, %.2f giây âm thanh trong %.2f giây (%.2fx).",
+                hits, len(cues), hits * 100 / len(cues), len(missing), rendered_seconds,
+                elapsed, rendered_seconds / elapsed)
     return ready
 
 
@@ -877,6 +956,8 @@ def preserve_segment_cache(files: JobFiles, timeline: dict) -> None:
         identity = speaker_id(line)
         voice = automatic.get(identity) or automatic["speaker-1"]
         cue = _speech_cue(index, line, speakers.get(identity, {}), voice)
+        if spoken_date_identity(cue.text) or spoken_date_identity(annotation.get("spoken_translation") or ""):
+            continue
         record = _cue_path(files.cue_cache, cue, line, providers[voice], timing)
         if _read_cue(files.cue_cache, record):
             continue
@@ -917,12 +998,16 @@ def remake_segment_voice(files: JobFiles, timeline: dict, line_id: str, target: 
     identity = speaker_id(line)
     speaker = next((item for item in timeline.get("speakers", []) if str(item["id"]) == identity), {})
     cue = _speech_cue(index, line, speaker, voice)
-    providers = _prepare_voices(tts, [cue], check, progress)
-    files.cue_cache.mkdir(parents=True, exist_ok=True)
-    if progress is not None:
-        progress("Đang chuẩn bị âm thanh của đoạn thoại đã chọn.")
-    timing = media.speech_timing_identity()
-    ready = _fill_speech_cues(timeline, lines, [cue], tts, providers, files.cue_cache, timing, check)
+    try:
+        providers = _prepare_voices(tts, [cue], check, progress)
+        files.cue_cache.mkdir(parents=True, exist_ok=True)
+        if progress is not None:
+            progress("Đang chuẩn bị âm thanh của đoạn thoại đã chọn.")
+        timing = media.speech_timing_identity()
+        ready = _fill_speech_cues(timeline, lines, [cue], tts, providers, files.cue_cache, timing, check)
+    finally:
+        log_tts_metrics(tts)
+        tts.close()
     write_speech_preview(files.cue_cache / ready[index]["path"], target, _volume(line), check)
     return target
 
@@ -937,11 +1022,40 @@ def _probe_source(source: Path, report: Report, check: Check) -> StageResult:
     return StageResult(metadata=info, state="draft", message="Đã đọc thông tin video.")
 
 
+def _stem_cache_key(files: JobFiles, mode: str) -> str:
+    identity = media.separation_cache_identity(
+        files.info, stream=files.options.get("audio_stream"), mode=mode, stem_streams=files.stem_streams,
+    )
+    return _digest([files.source_key, identity]) if identity else files.source_key
+
+
+def _has_saved_stems(files: JobFiles, key: str) -> bool:
+    if files.completed_stems.get("key") != key:
+        return False
+    try:
+        return all(path.is_file() and path.stat().st_size > 44 for path in files.stems.values())
+    except OSError:
+        return False
+
+
 def _extract_source_audio(files: JobFiles, report: Report, check: Check) -> StageResult:
     if not files.info["audio_tracks"]:
         raise RuntimeError("Video không có đường âm thanh để dịch.")
     _require_disk_space(files.work, files.source, files.duration)
-    track = media.select_audio_track(files.info["audio_tracks"], files.options.get("audio_stream"))
+    tracks = files.info["audio_tracks"]
+    track = media.select_audio_track(tracks, files.options.get("audio_stream"))
+    mode = files.options.get("separation") or "auto"
+    result = StageResult(result={"audio_stream": track["index"]})
+    if files.completed_stems and _has_saved_stems(files, _stem_cache_key(files, mode)):
+        check()
+        report("extract", 0.08, "Dùng lại ba đường âm thanh đã tách cho video này", files.duration)
+        return result
+    if mode not in {"bandit", "none"} and media.existing_stem_tracks(
+        tracks, track, mode=mode, stem_streams=files.stem_streams,
+    ):
+        check()
+        report("extract", 0.08, "Video có ba đường âm thanh riêng để trích xuất trực tiếp", files.duration)
+        return result
     message = "Đang tách đường âm thanh nguồn"
     if not files.prepared.is_file():
         report("extract", 0.0, message, 0.0)
@@ -950,16 +1064,13 @@ def _extract_source_audio(files: JobFiles, report: Report, check: Check) -> Stag
             progress=_stage_progress(report, check, "extract", 0.0, 0.08, files.duration, message),
         )
     report("extract", 0.08, "Đã tách đường âm thanh nguồn", files.duration)
-    return StageResult(result={"audio_stream": track["index"]})
+    return result
 
 
 def _separate_audio(files: JobFiles, report: Report, check: Check) -> StageResult:
     mode = files.options.get("separation") or "auto"
-    identity = media.separation_cache_identity(
-        files.info, stream=files.options.get("audio_stream"), mode=mode, stem_streams=files.stem_streams,
-    )
-    key = _digest([files.source_key, identity]) if identity else files.source_key
-    if files.completed_stems.get("key") != key or not all(path.is_file() for path in files.stems.values()):
+    key = _stem_cache_key(files, mode)
+    if not _has_saved_stems(files, key):
         files.stem_marker.unlink(missing_ok=True)
         for path in files.stems.values():
             path.unlink(missing_ok=True)
@@ -1066,7 +1177,6 @@ def _synthesize_audio(files: JobFiles, report: Report, check: Check) -> StageRes
     cues = _speech_cues(timeline, lines, files.options, catalog, automatic)
     check()
     report("synthesize", 0.70, "Đang chuẩn bị giọng đọc tiếng Việt", 0.0)
-    providers = _prepare_voices(tts, cues, check, lambda message: report("synthesize", 0.70, message, 0.0))
     timing = media.speech_timing_identity()
     files.cue_cache.mkdir(parents=True, exist_ok=True)
 
@@ -1074,7 +1184,12 @@ def _synthesize_audio(files: JobFiles, report: Report, check: Check) -> StageRes
         report("synthesize", 0.70 + 0.16 * (cue.index + 1) / len(lines),
                f"Đã tạo giọng cho đoạn {cue.index + 1}/{len(lines)}", cue.end)
 
-    ready = _fill_speech_cues(timeline, lines, cues, tts, providers, files.cue_cache, timing, check, on_ready)
+    try:
+        providers = _prepare_voices(tts, cues, check, lambda message: report("synthesize", 0.70, message, 0.0))
+        ready = _fill_speech_cues(timeline, lines, cues, tts, providers, files.cue_cache, timing, check, on_ready)
+    finally:
+        log_tts_metrics(tts)
+        tts.close()
     clips = _render_clips(lines, cues, ready, files.duration)
     signature = _digest([SPEECH_RENDER_REVISION, timing, files.duration, clips])
     timeline["_synthesized_key"] = signature

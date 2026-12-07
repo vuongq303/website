@@ -36,6 +36,7 @@ from .store import Store
 from .system import (
     ORIGINALS, OUTPUT, ROOT, WORK, check_storage, health, resource_status,
 )
+from .web_address import browser_origins, configured_host, configured_port
 
 LOGGER = logging.getLogger(__name__)
 STORE = Store()
@@ -44,8 +45,7 @@ STARTUP = StartupStatus(STORE, AUTH)
 STEM_FILES = {key: f"{key}.wav" for key in ("dialogue", "music", "effects", "translated", "mixed")}
 SUBTITLE_FILES = {key: f"subtitles.{key}" for key in ("srt", "vtt", "ass")}
 SESSION_SECURE = os.getenv("SESSION_SECURE", "false").lower() in {"1", "true", "yes"}
-WEB_PORT = os.getenv("VIDEO_TRANSLATOR_PORT") or "8000"
-DEFAULT_ORIGINS = f"http://127.0.0.1:{WEB_PORT},http://localhost:{WEB_PORT}"
+DEFAULT_ORIGINS = browser_origins(configured_host(), configured_port())
 
 
 def parse_origin(value: str) -> str | None:
@@ -67,7 +67,7 @@ def parse_origin(value: str) -> str | None:
 
 
 PUBLIC_ORIGINS = {
-    origin for value in (DEFAULT_ORIGINS + "," + os.getenv("PUBLIC_ORIGINS", "")).split(",")
+    origin for value in (*DEFAULT_ORIGINS, *os.getenv("PUBLIC_ORIGINS", "").split(","))
     if (origin := parse_origin(value.strip())) is not None
 }
 
@@ -158,6 +158,7 @@ async def expire_uploads():
 @asynccontextmanager
 async def lifespan(_app):
     STARTUP.reset()
+    logging.getLogger("uvicorn.access").disabled = True
     try:
         configure_log("web")
     except OSError:
@@ -209,6 +210,25 @@ async def protect_requests(request: Request, call_next):
         "img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
     )
     return response
+
+
+@app.middleware("http")
+async def log_http_request(request: Request, call_next):
+    started = time.monotonic()
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        return response
+    finally:
+        route = request.scope.get("route")
+        if request.url.path.startswith("/api/") or request.url.path in {"/health", "/ready"} or status_code >= 400:
+            template = getattr(route, "path", None) or "<unmatched>"
+            level = logging.ERROR if status_code >= 500 else logging.WARNING if status_code >= 400 else logging.INFO
+            if request.url.path in {"/health", "/ready"} and request.headers.get("user-agent") == "VietDub-Supervisor":
+                level = logging.DEBUG
+            LOGGER.log(level, "%s %s HTTP %d · %.1f ms", request.method, template, status_code,
+                       (time.monotonic() - started) * 1000, extra={"component": "HTTP"})
 
 
 @app.exception_handler(RequestValidationError)
@@ -1111,12 +1131,13 @@ def settings_page(request: Request):
     return html(request, "settings.html", user=user, health=get_health(user))
 
 
-LogLevel = Literal["", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL", "SERIOUS", "serious"]
+LogLevel = Literal["", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL", "SERIOUS", "serious"]
 LogQuery = Annotated[str, Query(max_length=200)]
 
 
 def can_open_log_folder(request):
-    return os.name == "nt" and request.client is not None and request.client.host in {"127.0.0.1", "::1"}
+    return (os.name == "nt" and request.client is not None and request.client.host in {"127.0.0.1", "::1"}
+            and request.url.hostname in {"localhost", "127.0.0.1", "::1"})
 
 
 @app.get("/api/admin/system-logs")

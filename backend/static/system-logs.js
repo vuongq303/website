@@ -4,7 +4,7 @@ const systemLogs = '/api/admin/system-logs';
 const logDate = new Intl.DateTimeFormat('vi-VN', { dateStyle: 'short', timeStyle: 'medium' });
 const logCount = new Intl.NumberFormat('vi-VN');
 const levelStyles = {
-  DEBUG: 'check-unknown', INFO: 'check-pass', WARNING: 'check-warning',
+  DEBUG: 'check-unknown', INFO: 'check-pass', SUCCESS: 'check-pass', WARNING: 'check-warning',
   ERROR: 'check-failed', CRITICAL: 'check-failed',
 };
 
@@ -133,10 +133,9 @@ function setupSystemLogs(panel) {
     const query = queryString();
     exportLink.href = `${systemLogs}/export${query}`;
     list.setAttribute('aria-busy', 'true');
-    const results = await Promise.allSettled([
-      request(`${systemLogs}${query}`, { signal }),
-      request(`${systemLogs}?level=serious&limit=1`, { signal }),
-    ]);
+    const recordsRequest = request(`${systemLogs}${query}`, { signal });
+    const recentRequest = query === '?level=serious' ? recordsRequest : request(`${systemLogs}?level=serious&limit=1`, { signal });
+    const results = await Promise.allSettled([recordsRequest, recentRequest]);
     if (signal.aborted) return;
     list.removeAttribute('aria-busy');
     const [records, recent] = results;

@@ -89,6 +89,12 @@ export function initializeTimeline(root, memory = {}) {
   let completed = root.dataset.state === 'completed';
   let segments = initial.segments;
   let segmentById = new Map(segments.map((line) => [String(line.id), line]));
+  let totalSegments = initial.total_segments ?? segments.length;
+  let allSegmentsLoaded = totalSegments <= PAGE_SIZE;
+  const edited = new Set();
+  let pendingSegments;
+  let matchCache;
+  let searchTimer;
   let projectVoice = initial.voice ?? null;
   let page = 0;
   let pageCount = 1;
@@ -96,6 +102,27 @@ export function initializeTimeline(root, memory = {}) {
   let saveRequest;
   let choosing = false;
   let audioRequest;
+
+  function loadSegments() {
+    if (allSegmentsLoaded) return Promise.resolve();
+    if (!pendingSegments) {
+      pendingSegments = request(timelineEndpoint, { signal: eventScope.signal }).then((result) => {
+        if (!Array.isArray(result.segments)) throw new Error('Dữ liệu dòng thời gian không hợp lệ.');
+        segments = result.segments.map((line) => {
+          const id = String(line.id);
+          return edited.has(id) ? segmentById.get(id) : line;
+        });
+        segmentById = new Map(segments.map((line) => [String(line.id), line]));
+        totalSegments = segments.length;
+        allSegmentsLoaded = true;
+        matchCache = null;
+      }).catch((failure) => {
+        if (failure.name === 'AbortError') throw failure;
+        throw new Error('Không thể tải thêm lời thoại. Hãy thử lại.');
+      }).finally(() => { pendingSegments = null; });
+    }
+    return pendingSegments;
+  }
 
   function message(error = '') {
     const target = elements['timeline-error'];
@@ -234,12 +261,21 @@ export function initializeTimeline(root, memory = {}) {
   function renderPage() {
     const query = elements['timeline-search'].value.trim().toLocaleLowerCase('vi');
     const warnings = elements['warning-only'].checked;
-    const matching = segments.filter((line) => {
-      if (warnings && !line.warning) return false;
-      return !query || [line.text, line.translation, speakerNames.get(line.speaker), line.speaker]
-        .some((part) => String(part ?? '').toLocaleLowerCase('vi').includes(query));
-    });
-    pageCount = Math.max(1, Math.ceil(matching.length / PAGE_SIZE));
+    let matching = segments;
+    if (query || warnings) {
+      if (!matchCache || matchCache.query !== query || matchCache.warnings !== warnings) {
+        matching = segments.filter((line) => {
+          if (warnings && !line.warning) return false;
+          return !query || [line.text, line.translation, speakerNames.get(line.speaker), line.speaker]
+            .some((part) => String(part ?? '').toLocaleLowerCase('vi').includes(query));
+        });
+        matchCache = { query, warnings, matching };
+      } else {
+        matching = matchCache.matching;
+      }
+    }
+    const matches = allSegmentsLoaded ? matching.length : totalSegments;
+    pageCount = Math.max(1, Math.ceil(matches / PAGE_SIZE));
     page = Math.max(0, Math.min(page, pageCount - 1));
     const fragment = document.createDocumentFragment();
     for (const line of matching.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)) {
@@ -248,7 +284,7 @@ export function initializeTimeline(root, memory = {}) {
       fragment.append(row);
     }
     segmentList.replaceChildren(fragment);
-    elements['timeline-empty'].hidden = matching.length > 0;
+    elements['timeline-empty'].hidden = matches > 0;
     elements['timeline-pages'].hidden = pageCount < 2;
     elements['page-number'].textContent = `Trang ${page + 1} / ${pageCount}`;
     root.querySelector('[data-page-step="-1"]').disabled = page === 0;
@@ -256,6 +292,19 @@ export function initializeTimeline(root, memory = {}) {
     elements['project-voice'].textContent = projectVoice ? catalog.get(projectVoice)?.name || 'Giọng chưa sẵn sàng'
       : 'Tự động theo lời thoại gốc';
     showSelection();
+  }
+
+  async function updatePage(nextPage) {
+    try {
+      if (nextPage > 0 || elements['timeline-search'].value.trim() || elements['warning-only'].checked) {
+        await loadSegments();
+      }
+      if (eventScope.signal.aborted) return;
+      page = nextPage;
+      renderPage();
+    } catch (error) {
+      if (error.name !== 'AbortError') message(error.message);
+    }
   }
 
   function save() {
@@ -267,6 +316,7 @@ export function initializeTimeline(root, memory = {}) {
     saveButton.textContent = 'Đang lưu';
     message();
     saveRequest = (async () => {
+      await loadSegments();
       segments.forEach((line) => validateLine(line, duration));
       const result = await request(timelineEndpoint, {
         method: 'PUT',
@@ -276,6 +326,9 @@ export function initializeTimeline(root, memory = {}) {
       segments = result.segments;
       segmentById = new Map(segments.map((line) => [String(line.id), line]));
       projectVoice = result.voice ?? null;
+      totalSegments = segments.length;
+      edited.clear();
+      matchCache = null;
       completed = false;
       dirty = false;
       renderPage();
@@ -316,12 +369,15 @@ export function initializeTimeline(root, memory = {}) {
         for (const voice of state.voices) catalog.set(voice.id, voice);
         if (!catalog.get(choice)?.available) throw new Error('Giọng đã tải chưa sẵn sàng trên máy chủ.');
       }
+      if (kind === 'default') await loadSegments();
       const targets = kind === 'default' ? segments.filter((line) => !line.voice) : ids.map((id) => segmentById.get(id));
       if (kind === 'default') projectVoice = choice;
       for (const line of targets) {
         if (kind !== 'default') line.voice = choice;
         if (!emotionOptions(line).some((option) => option.id === line.emotion)) line.emotion = null;
-        audioResults.delete(String(line.id));
+        const id = String(line.id);
+        edited.add(id);
+        audioResults.delete(id);
       }
       markDirty();
       renderPage();
@@ -393,8 +449,9 @@ export function initializeTimeline(root, memory = {}) {
   root.addEventListener('input', (event) => {
     const control = event.target;
     if (control.matches('[data-timeline-search], [data-warning-only]')) {
-      page = 0;
-      renderPage();
+      clearTimeout(searchTimer);
+      if (control === elements['timeline-search']) searchTimer = setTimeout(() => updatePage(0), 125);
+      else updatePage(0);
       return;
     }
     const row = control.closest('[data-segment-row]');
@@ -413,6 +470,8 @@ export function initializeTimeline(root, memory = {}) {
     if (field === 'volume') value /= 100;
     if (field === 'emotion') value ||= null;
     line[field] = value;
+    edited.add(id);
+    if (field === 'text' || field === 'translation') matchCache = null;
     audioResults.delete(id);
     showAudio(row, line);
     if (field === 'start' || field === 'end') syncTimestamp(row, line);
@@ -436,9 +495,9 @@ export function initializeTimeline(root, memory = {}) {
         check.dispatchEvent(new Event('input', { bubbles: true }));
       }
     } else if ('pageStep' in button.dataset) {
-      page += Number(button.dataset.pageStep);
-      renderPage();
-      elements['timeline-pages'].querySelector('button:not([disabled])')?.focus();
+      updatePage(page + Number(button.dataset.pageStep)).then(() => {
+        elements['timeline-pages'].querySelector('button:not([disabled])')?.focus();
+      });
     } else {
       const row = button.closest('[data-segment-row]');
       if (!row) return;
@@ -469,6 +528,7 @@ export function initializeTimeline(root, memory = {}) {
     save,
     isDirty: () => dirty || choosing || Boolean(audioRequest),
     destroy() {
+      clearTimeout(searchTimer);
       eventScope.abort();
       controllers.delete(root);
     },

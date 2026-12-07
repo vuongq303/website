@@ -23,7 +23,13 @@ from .system import LOGS
 
 
 LOG_RETENTION_DAYS = 30
-LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+SUCCESS = 25
+logging.addLevelName(SUCCESS, "SUCCESS")
+_LEVEL_VALUES = {
+    "DEBUG": logging.DEBUG, "INFO": logging.INFO, "SUCCESS": SUCCESS,
+    "WARNING": logging.WARNING, "ERROR": logging.ERROR, "CRITICAL": logging.CRITICAL,
+}
+LEVELS = tuple(_LEVEL_VALUES)
 _SERVICES = ("startup", "server", "web", "worker", "worker-task", "bandit", "bandit-install", "ollama", "media", "tts")
 _LOG_NAME = re.compile(
     r"(?P<service>" + "|".join(sorted(_SERVICES, key=len, reverse=True)) + r")"
@@ -53,16 +59,23 @@ _SECRET_VALUE = re.compile(
 )
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _CONTROLS = re.compile(r"[\x00-\x08\x0b-\x0d\x0e-\x1f\x7f]")
-_PREFIX_LEVEL = re.compile(r"(?i)(?:^\s*\[?|\blevel=)(DEBUG|INFO|WARN(?:ING)?|ERROR|CRITICAL|FATAL)\b")
+_PREFIX_LEVEL = re.compile(r"(?i)(?:^\s*\[?|\blevel=)(DEBUG|INFO|SUCCESS|WARN(?:ING)?|ERROR|CRITICAL|FATAL)\b")
 _LEGACY = re.compile(
     r"^(?P<date>\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:[,.]\d+)?(?:Z|[+-]\d\d:\d\d)?)"
-    r"\s+(?P<level>DEBUG|INFO|WARN(?:ING)?|ERROR|CRITICAL|FATAL)\s+(?P<message>.*)$"
+    r"\s+(?P<level>DEBUG|INFO|SUCCESS|WARN(?:ING)?|ERROR|CRITICAL|FATAL)\s+(?P<message>.*)$"
 )
+_COLORS = {
+    "DEBUG": "\033[90m", "INFO": "\033[36m", "SUCCESS": "\033[32m",
+    "WARNING": "\033[33m", "ERROR": "\033[31m", "CRITICAL": "\033[1;31m",
+}
+_RELAY_PREFIX = "VIETDUB_LOG "
+_RELAY_MAX_BYTES = 4000
 _MAX_MESSAGE = 12_000
 _TAIL_BYTES = 300_000
 _MAX_FILES = 32
 _MAX_ENTRIES = 1000
 _LOCK = RLock()
+_OUTPUT_LOCK = RLock()
 _WRITE_FAILURES = deque(maxlen=8)
 
 
@@ -110,6 +123,8 @@ def redact(value: object) -> str:
 
 class _RedactRecord(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
+        if getattr(record, "vietdub_redacted", False):
+            return True
         try:
             record.msg = redact(record.getMessage())
         except (ValueError, TypeError):
@@ -121,16 +136,36 @@ class _RedactRecord(logging.Filter):
             record.exc_text = redact(record.exc_text)
         if record.stack_info:
             record.stack_info = redact(record.stack_info)
+        record.vietdub_redacted = True
         return True
 
 
 def _level_name(value: str) -> str:
-    name = value.upper()
+    name = value.strip().upper()
     return {"WARN": "WARNING", "FATAL": "CRITICAL"}.get(name, name)
 
 
 def _timestamp(value: float) -> str:
     return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _component(value: object, service: str) -> str:
+    if not isinstance(value, str):
+        return service
+    label = redact(value).replace("[", "").replace("]", "").splitlines()
+    return (label[0].strip()[:48] if label else "") or service
+
+
+def _record_entry(record: logging.LogRecord, service: str) -> dict:
+    message = "\n".join(part for part in (record.getMessage(), record.exc_text, record.stack_info) if part)
+    return {
+        "timestamp": _timestamp(record.created),
+        "level": _level_name(record.levelname),
+        "service": service,
+        "component": _component(getattr(record, "component", ""), service),
+        "logger": redact(record.name),
+        "message": message[:_MAX_MESSAGE],
+    }
 
 
 class _JsonFormatter(logging.Formatter):
@@ -139,14 +174,7 @@ class _JsonFormatter(logging.Formatter):
         self.service = service
 
     def format(self, record: logging.LogRecord) -> str:
-        message = "\n".join(part for part in (record.getMessage(), record.exc_text, record.stack_info) if part)
-        return json.dumps({
-            "timestamp": _timestamp(record.created),
-            "level": _level_name(record.levelname),
-            "service": self.service,
-            "logger": redact(record.name),
-            "message": message[:_MAX_MESSAGE],
-        }, ensure_ascii=False)
+        return json.dumps(_record_entry(record, self.service), ensure_ascii=False)
 
 
 class _ApplicationHandler(RotatingFileHandler):
@@ -163,6 +191,10 @@ class _ApplicationHandler(RotatingFileHandler):
         )
         self.addFilter(_RedactRecord())
         self.setFormatter(_JsonFormatter(service))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        record.vietdub_saved = True
+        super().emit(record)
 
     def _open(self):
         path = Path(self.baseFilename)
@@ -181,22 +213,21 @@ class _ApplicationHandler(RotatingFileHandler):
     def handleError(self, record: logging.LogRecord) -> None:
         # The GUI supervisor can route sys.stderr back to this same logger.
         # Report a failed sink without recursively trying to write to it.
+        record.vietdub_saved = False
         now = time.monotonic()
         if now - self.last_error_at < 30:
             return
         self.last_error_at = now
         failure = sys.exc_info()[1]
         message = f"Không ghi được nhật ký ({type(failure).__name__}). Kiểm tra quyền truy cập và dung lượng ổ đĩa."
+        entry = {
+            "timestamp": _timestamp(record.created), "level": "ERROR", "service": self.service,
+            "component": self.service, "logger": "backend.runtime_logs", "message": message,
+        }
         with _LOCK:
-            _WRITE_FAILURES.append({
-                "timestamp": _timestamp(record.created), "level": "ERROR", "service": self.service,
-                "logger": "backend.runtime_logs", "message": message,
-            })
+            _WRITE_FAILURES.append(entry)
         if sys.__stderr__ is not None:
-            try:
-                sys.__stderr__.write(message + "\n")
-            except (OSError, ValueError):
-                pass
+            write_terminal(entry, stream=sys.__stderr__)
 
 
 _HANDLERS: dict[tuple[int, str], _ApplicationHandler] = {}
@@ -212,11 +243,143 @@ def _handler(service: str) -> _ApplicationHandler:
 
 def _logging_level() -> int:
     name = _level_name(os.getenv("VIDEO_LOG_LEVEL", "INFO"))
-    return getattr(logging, name) if name in LEVELS else logging.INFO
+    return _LEVEL_VALUES.get(name, logging.INFO)
 
 
-def configure_log(service: str) -> None:
-    """Write application records to the rotating sink without duplicating console output."""
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "").lower() in {"1", "true", "yes", "on"}
+
+
+def _terminal_colors(stream) -> bool:
+    if os.getenv("NO_COLOR") or os.getenv("VIDEO_LOG_COLOR", "auto").lower() in {
+        "0", "false", "no", "off", "never",
+    }:
+        return False
+    try:
+        if not stream.isatty():
+            return False
+        if os.name != "nt":
+            return os.getenv("TERM") != "dumb"
+
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetConsoleMode.argtypes = wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)
+        kernel.SetConsoleMode.argtypes = wintypes.HANDLE, wintypes.DWORD
+        mode = wintypes.DWORD()
+        return bool(kernel.GetConsoleMode(handle, ctypes.byref(mode)) and kernel.SetConsoleMode(handle, mode.value | 4))
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _terminal_line(entry: dict, color: bool) -> str:
+    level = entry["level"]
+    badge = f"[{level}]"
+    if color and level in _COLORS:
+        badge = f"{_COLORS[level]}{badge}\033[0m"
+    component = (entry.get("component") or entry["service"]).upper()
+    prefix = f"[{entry['timestamp']}] {badge} [{component}]"
+    return "\n".join(f"{prefix} {line}" for line in (entry["message"].splitlines() or [""]))
+
+
+def _relay_frame(entry: dict, saved: bool) -> str:
+    payload = {**entry, "saved": saved}
+    while True:
+        frame = _RELAY_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if len(frame.encode("utf-8", errors="replace")) < _RELAY_MAX_BYTES:
+            return frame
+        # Keep each frame small enough for a single pipe write and keep the
+        # complete record in the child process's own file.
+        payload["message"] = payload["message"][:len(payload["message"]) // 2] + " …"
+        payload["logger"] = payload["logger"][:120]
+
+
+def _write_output(stream, line: str) -> None:
+    # Web, worker, and tool readers may share the supervisor's console.
+    with _OUTPUT_LOCK:
+        try:
+            stream.write(line + "\n")
+            stream.flush()
+        except (OSError, UnicodeError, ValueError):
+            # A parent can close its pipe while the child is shutting down.
+            # The rotating log remains the durable copy.
+            pass
+
+
+class _OutputHandler(logging.Handler):
+    def __init__(self, service: str, stream, *, relay: bool) -> None:
+        super().__init__()
+        self.service = service
+        self.stream = stream
+        self.relay = relay
+        self.color = not relay and _terminal_colors(stream)
+        self.addFilter(_RedactRecord())
+
+    def send(self, entry: dict, *, saved: bool) -> None:
+        if self.relay and _logging_level() == logging.DEBUG and len(entry["message"].encode("utf-8")) > 3000:
+            # Keep complete diagnostics in verbose mode without writing oversized pipe frames.
+            message = entry["message"]
+            for line in message.splitlines():
+                for start in range(0, max(1, len(line)), 640):
+                    fragment = {**entry, "message": line[start:start + 640]}
+                    _write_output(self.stream, _relay_frame(fragment, saved))
+            return
+        line = _relay_frame(entry, saved) if self.relay else _terminal_line(entry, self.color)
+        _write_output(self.stream, line)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.send(_record_entry(record, self.service), saved=getattr(record, "vietdub_saved", False))
+
+
+def write_terminal(entry: dict, *, stream=None) -> None:
+    """Display a previously read log without writing it to a second file."""
+    target = stream if stream is not None else sys.__stdout__
+    if target is None:
+        return
+    service = entry.get("service", "startup")
+    if service not in _SERVICES:
+        service = "startup"
+    level = _level_name(str(entry.get("level", "INFO")))
+    try:
+        timestamp = _timestamp(datetime.fromisoformat(entry.get("timestamp", "")).timestamp())
+    except (OSError, OverflowError, TypeError, ValueError):
+        timestamp = _timestamp(time.time())
+    safe = {
+        "service": service,
+        "component": _component(entry.get("component"), service),
+        "timestamp": timestamp,
+        "level": level if level in LEVELS else "INFO",
+        "message": redact(entry.get("message", "")),
+    }
+    _write_output(target, _terminal_line(safe, _terminal_colors(target)))
+
+
+def _add_output(logger: logging.Logger, service: str, *, console, relay, stream) -> None:
+    local = next((item for item in logger.handlers if isinstance(item, _OutputHandler)), None)
+    inherited = local
+    if inherited is None and logger is not logging.getLogger():
+        inherited = next((item for item in logging.getLogger().handlers if isinstance(item, _OutputHandler)), None)
+    if relay is None:
+        relay = False if console is True else (inherited.relay if inherited else _env_flag("VIDEO_LOG_RELAY"))
+    if console is None:
+        console = not inherited.relay if inherited else _env_flag("VIDEO_LOG_CONSOLE")
+    if stream is None:
+        stream = inherited.stream if inherited is not None else sys.__stdout__
+    if console or relay:
+        if (local is not None and local.service == service and local.stream is stream
+                and local.relay == relay and logger.handlers[-1] is local):
+            return
+    if local is not None:
+        logger.removeHandler(local)
+    if (console or relay) and stream is not None:
+        logger.addHandler(_OutputHandler(service, stream, relay=relay))
+
+
+def configure_log(service: str, *, console: bool | None = None, stream=None, relay: bool | None = None) -> None:
+    """Write application records to the rotating sink and optionally the console or a parent pipe."""
     handler = _handler(service)
     with _LOCK:
         root = logging.getLogger()
@@ -229,6 +392,7 @@ def configure_log(service: str) -> None:
         if handler not in root.handlers:
             root.addHandler(handler)
         root.setLevel(_logging_level())
+        _add_output(root, service, console=console, relay=relay, stream=stream)
 
         if service in {"web", "server"}:
             for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
@@ -239,7 +403,8 @@ def configure_log(service: str) -> None:
                 log.propagate = True
 
 
-def service_logger(service: str) -> logging.Logger:
+def service_logger(service: str, *, console: bool | None = None, stream=None,
+                   relay: bool | None = None) -> logging.Logger:
     """Capture one subprocess stream without altering the web server's logger."""
     handler = _handler(service)
     with _LOCK:
@@ -251,6 +416,7 @@ def service_logger(service: str) -> logging.Logger:
             logger.addHandler(handler)
         logger.propagate = False
         logger.setLevel(_logging_level())
+        _add_output(logger, service, console=console, relay=relay, stream=stream)
         return logger
 
 
@@ -261,9 +427,43 @@ def stream_process_log(lines, logger: logging.Logger, level: int = logging.INFO)
         line = line.rstrip()
         if not line:
             continue
+        if line.startswith(_RELAY_PREFIX) and _forward_relay(line, logger):
+            continue
         match = _PREFIX_LEVEL.search(line)
-        severity = getattr(logging, _level_name(match[1]), level) if match else level
+        severity = _LEVEL_VALUES.get(_level_name(match[1]), level) if match else level
         logger.log(severity, "%s", line)
+
+
+def _forward_relay(line: str, logger: logging.Logger) -> bool:
+    raw = line[len(_RELAY_PREFIX):]
+    if len(raw) > _RELAY_MAX_BYTES:
+        return False
+    try:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError):
+        return False
+    if (not isinstance(payload, dict) or payload.get("service") not in _SERVICES
+            or not isinstance(payload.get("saved"), bool)):
+        return False
+    entry = _entry(raw, payload["service"], time.time())
+    if entry is None:
+        return False
+    severity = _LEVEL_VALUES[entry["level"]]
+    if not logger.isEnabledFor(severity):
+        return True
+    if payload["saved"]:
+        for handler in logger.handlers:
+            if isinstance(handler, _OutputHandler):
+                handler.send(entry, saved=True)
+        return True
+
+    record = logger.makeRecord(
+        entry["logger"] or logger.name, severity, "", 0, entry["message"], (), None,
+        extra={"component": entry["component"]},
+    )
+    record.created = datetime.fromisoformat(entry["timestamp"]).timestamp()
+    logger.handle(record)
+    return True
 
 
 def _regular_file(path: Path):
@@ -321,6 +521,7 @@ def _entry(line: str, service: str, modified: float) -> dict | None:
         message = value["message"]
         logger = value.get("logger", "")
         logger = logger if isinstance(logger, str) else ""
+        component = value.get("component")
     else:
         match = _LEGACY.fullmatch(line)
         when = modified
@@ -333,6 +534,7 @@ def _entry(line: str, service: str, modified: float) -> dict | None:
         severity = match["level"] if match else (prefix[1] if prefix else "INFO")
         message = match["message"] if match else line
         logger = ""
+        component = None
     severity = _level_name(severity)
     try:
         timestamp = _timestamp(when)
@@ -342,6 +544,7 @@ def _entry(line: str, service: str, modified: float) -> dict | None:
         "timestamp": timestamp,
         "level": severity if severity in LEVELS else "INFO",
         "service": service,
+        "component": _component(component, service),
         "logger": redact(logger),
         "message": redact(message),
     }
@@ -358,7 +561,8 @@ def _matching_entries(level: str, query: str):
                 return False
         elif level in LEVELS and entry["level"] != level:
             return False
-        return not query or any(query in entry[key].casefold() for key in ("message", "logger", "service"))
+        return not query or any(query in entry.get(key, "").casefold()
+                                for key in ("message", "logger", "service", "component"))
 
     yield from (entry for entry in failures if matches(entry))
     for info, path, match in files:
@@ -378,7 +582,8 @@ def read_logs(*, level: str = "", query: str = "", limit: int = 250) -> list[dic
 
 
 def _text(entry: dict) -> str:
-    return f"{entry['timestamp']} {entry['level']} [{entry['service']}] {entry['logger']} {entry['message']}".rstrip()
+    component = entry.get("component", entry["service"])
+    return f"{entry['timestamp']} {entry['level']} [{component}] {entry['logger']} {entry['message']}".rstrip()
 
 
 def recent_system_logs() -> list[str]:

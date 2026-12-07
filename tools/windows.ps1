@@ -102,16 +102,13 @@ function Select-TorchVariant {
     return 'cpu'
 }
 
-function Write-ApplicationShortcut {
-    $pythonw = Join-Path $repository '.venv\Scripts\pythonw.exe'
-    if (-not (Test-Path -LiteralPath $pythonw)) { throw 'Missing pythonw.exe in .venv. Reinstall Python 3.11 for Windows.' }
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut((Join-Path $repository 'VietDub Studio.lnk'))
-    $shortcut.TargetPath = $pythonw
-    $shortcut.Arguments = '"' + (Join-Path $repository 'start.pyw') + '"'
-    $shortcut.WorkingDirectory = $repository
-    $shortcut.Description = 'Open VietDub Studio'
-    $shortcut.Save()
+function Start-Website([string]$ListenHost, [int]$ListenPort) {
+    $arguments = @('-m', 'tools.desktop', 'start')
+    if ($ListenHost) { $arguments += @('--host', $ListenHost) }
+    if ($ListenPort) { $arguments += @('--port', "$ListenPort") }
+    if ($NoBrowser) { $arguments += '--no-browser' }
+    & $venv @arguments
+    if ($LASTEXITCODE -ne 0) { throw "VietDub Studio exited with code $LASTEXITCODE." }
 }
 
 function Install-Website {
@@ -156,8 +153,7 @@ function Install-Website {
         Write-Warning "Optional processing tool check: $_"
     }
     Invoke-Checked $venv @('-m', 'tools.desktop', 'check')
-    Write-ApplicationShortcut
-    Write-Host 'Python environment installed. Open VietDub Studio.lnk to start the application.'
+    Write-Host 'Python environment installed. Run start.bat to start the local server.'
 }
 
 try {
@@ -174,22 +170,15 @@ try {
             if ($TtsOnly) { $arguments += '--tts-only' }
             Invoke-Checked $venv $arguments
         }
-        'Start' {
-            $arguments = @('-m', 'tools.desktop', 'start')
-            if ($NoBrowser) { $arguments += '--no-browser' }
-            Invoke-Checked $venv $arguments
-        }
+        'Start' { Start-Website }
         'Stop' { Invoke-Checked $venv @('-m', 'tools.desktop', 'stop') }
         'Update' {
-            $previousWindow = & $venv -c "from tools.desktop import current_instance; active = current_instance(); print(active.get('window_status', 'idle') if active else 'stopped')"
+            $instanceJson = & $venv -c 'import json; from tools.desktop import current_instance; print(json.dumps(current_instance() or {}))'
             if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the managed instance.' }
+            $instance = $instanceJson | ConvertFrom-Json
             Invoke-Checked $venv @('-m', 'tools.desktop', 'stop')
             Install-Website
-            if ($previousWindow -ne 'stopped') {
-                $arguments = @('-m', 'tools.desktop', 'start')
-                if ($previousWindow -notin @('open', 'opening')) { $arguments += '--no-browser' }
-                Invoke-Checked $venv $arguments
-            }
+            if ($instance.pid) { Start-Website $instance.host $instance.port }
         }
         'Backup' { Invoke-Checked $venv @('-m', 'tools.desktop', 'backup') }
     }

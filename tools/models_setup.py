@@ -216,7 +216,7 @@ def _voice_install_lock(path: Path, check=None):
 
 def install_vieneu(models: Path, *, target: Path | None = None) -> None:
     from backend.tts_models import VIENEU_CODEC_FILES, VIENEU_CODEC_REPO, VIENEU_GRAPH_FILES, VIENEU_MODEL_REPO, VIENEU_VERSION
-    from backend.system import CREATE_NO_WINDOW
+    from backend.system import CREATE_NO_WINDOW, prepare_child_python
 
     target = target or settings_path("VIENEU_MODEL_DIR", str(models / "vieneu-v3-turbo"))
     with _voice_install_lock(target / ".install.lock"):
@@ -229,10 +229,12 @@ def install_vieneu(models: Path, *, target: Path | None = None) -> None:
         install_hf(VIENEU_MODEL_REPO, target, {f"onnx_update/{name}" for name in VIENEU_GRAPH_FILES}, token=False)
         install_hf(VIENEU_CODEC_REPO, target / "codec", set(VIENEU_CODEC_FILES), token=False)
         if not sdk_ready:
+            command, environment = prepare_child_python([
+                sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input", "install",
+                "-r", str(ROOT / "requirements.txt"), f"vieneu=={VIENEU_VERSION}",
+            ])
             subprocess.run(
-                [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input", "install",
-                 "-r", str(ROOT / "requirements.txt"), f"vieneu=={VIENEU_VERSION}"], check=True,
-                creationflags=CREATE_NO_WINDOW,
+                command, check=True, env=environment, creationflags=CREATE_NO_WINDOW,
             )
 
 

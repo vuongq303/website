@@ -1,31 +1,29 @@
 {% from 'macros.html' import heading, icon, seconds, stamp, state %}
 {% set stages = {'queued':'Đang chờ đến lượt','probe':'Phân tích video','extract':'Tách đường âm thanh','separate':'Tách âm thanh','transcribe':'Nhận diện lời thoại','diarize':'Phân biệt người nói','translate':'Dịch lời thoại','review':'Duyệt bản dịch','synthesize':'Tạo giọng nói','synchronize':'Đồng bộ lời thoại','mix':'Trộn âm thanh','export':'Xuất video','completed':'Xuất video hoàn tất'} %}
-<section class="card progress-card" id="project-status" data-project-status hx-get="/projects/{{ job.id }}/status" hx-trigger="status-changed from:body" hx-swap="outerHTML"{% if job.state == 'draft' %} hidden{% endif %}>
+{% set actions = [('pause','Tạm dừng','pause','secondary',['running']),('resume','Tiếp tục','play','secondary',['paused']),('cancel','Hủy','stop','quiet',['queued','running','paused']),('retry','Thử lại','refresh','secondary',['failed','cancelled'])] %}
+<section class="card progress-card" id="project-status" data-project-status{% if job.state == 'draft' %} hidden{% endif %}>
   {% call heading('activity','Tiến trình xử lý') %}{{ state(job.state) }}{% endcall %}
-  <div class="progress-head"><strong>{{ stages.get(job.stage,job.stage or 'Đang chờ cập nhật') }}</strong><span>{{ '%g'|format(job.progress or 0) }}%</span></div>
+  <div class="progress-head"><strong data-status-stage>{{ stages.get(job.stage,job.stage or 'Đang chờ cập nhật') }}</strong><span data-status-percent>{{ '%g'|format(job.progress or 0) }}%</span></div>
   <progress max="100" value="{{ job.progress or 0 }}" aria-label="Tiến trình xử lý"></progress>
   <div class="progress-meta progress-timing">
-    <span>{{ icon('clock',15) }} Đã xử lý {{ seconds(job.processed_seconds) }}</span>
-    {% if job.metadata.duration %}<span>Tổng thời lượng {{ seconds(job.metadata.duration) }}</span>{% endif %}
-    {% if job.elapsed_seconds is number %}<span>Đã chạy {{ seconds(job.elapsed_seconds) }}</span>{% endif %}
-    {% if job.eta_seconds is number %}<span>Còn khoảng {{ seconds(job.eta_seconds) }}</span>{% endif %}
-    {% if job.queue_position %}<span>Vị trí hàng đợi {{ job.queue_position }}</span>{% endif %}
+    <span>{{ icon('clock',15) }} <span data-status-processed>Đã xử lý {{ seconds(job.processed_seconds) }}</span></span>
+    <span data-status-duration{% if not job.metadata.duration %} hidden{% endif %}>Tổng thời lượng {{ seconds(job.metadata.duration|default(none)) }}</span>
+    <span data-status-elapsed{% if job.elapsed_seconds is not number %} hidden{% endif %}>Đã chạy {{ seconds(job.elapsed_seconds|default(none)) }}</span>
+    <span data-status-eta{% if job.eta_seconds is not number %} hidden{% endif %}>Còn khoảng {{ seconds(job.eta_seconds|default(none)) }}</span>
+    <span data-status-position{% if not job.queue_position %} hidden{% endif %}>Vị trí hàng đợi {{ job.queue_position or '' }}</span>
   </div>
-  {% if job.pending_action %}<p class="job-notice">Đang chờ điểm ngắt an toàn để {{ 'tạm dừng' if job.pending_action == 'pause' else 'hủy' }}.</p>{% endif %}
-  {% if job.message %}<p class="job-notice">{{ job.message }}</p>{% endif %}
-  {% if job.error %}<p class="error-line" role="alert">{{ job.error }}</p>{% endif %}
-  {% if job.state in ('queued','running','paused','failed','cancelled') %}
-    <div class="action-row">
-      {% if job.state == 'running' %}<button type="button" class="button secondary" data-job-action="pause"{% if job.pending_action %} disabled{% endif %}>{{ icon('pause',16) }} Tạm dừng</button>{% endif %}
-      {% if job.state == 'paused' %}<button type="button" class="button secondary" data-job-action="resume"{% if job.pending_action %} disabled{% endif %}>{{ icon('play',16) }} Tiếp tục</button>{% endif %}
-      {% if job.state in ('queued','running','paused') %}<button type="button" class="button quiet" data-job-action="cancel"{% if job.pending_action %} disabled{% endif %}>{{ icon('stop',16) }} Hủy</button>{% endif %}
-      {% if job.state in ('failed','cancelled') %}<button type="button" class="button secondary" data-job-action="retry">{{ icon('refresh',16) }} Thử lại</button>{% endif %}
-    </div>
-  {% endif %}
-  {% if job.logs %}
-    <details class="logs" data-status-logs>
-      <summary>Nhật ký tác vụ</summary>
-      <ul>{% for log in job.logs %}<li>{{ stamp(log.time) }}<span>{{ log.message }}</span></li>{% endfor %}</ul>
-    </details>
-  {% endif %}
+  <p class="job-notice" data-status-pending{% if not job.pending_action %} hidden{% endif %}>Đang chờ điểm ngắt an toàn để {{ 'tạm dừng' if job.pending_action == 'pause' else 'hủy' }}.</p>
+  <p class="job-notice" data-status-message{% if not job.message %} hidden{% endif %}>{{ job.message or '' }}</p>
+  <p class="error-line" role="alert" data-status-error{% if not job.error %} hidden{% endif %}>{{ job.error or '' }}</p>
+  <div class="action-row" data-status-actions{% if job.state not in ('queued','running','paused','failed','cancelled') %} hidden{% endif %}>
+    {% for action, label, symbol, style, states in actions %}
+      <button type="button" class="button {{ style }}" data-job-action="{{ action }}" data-job-states="{{ states|join(' ') }}"{% if job.pending_action %} disabled{% endif %}{% if job.state not in states %} hidden{% endif %}>{{ icon(symbol,16) }} {{ label }}</button>
+    {% endfor %}
+  </div>
+  <details class="logs" data-status-logs{% if not job.logs %} hidden{% endif %}>
+    <summary>Nhật ký tác vụ</summary>
+    <ul>{% for log in job.logs %}<li>{{ stamp(log.time) }}<span>{{ log.message }}</span></li>{% endfor %}</ul>
+  </details>
+  <template data-stage-labels>{{ stages|tojson }}</template>
+  <template data-state-labels>{{ {'draft':'Bản nháp','queued':'Đang chờ','running':'Đang xử lý','paused':'Đã tạm dừng','review':'Chờ duyệt','completed':'Hoàn tất','cancelled':'Đã hủy','failed':'Có lỗi'}|tojson }}</template>
 </section>

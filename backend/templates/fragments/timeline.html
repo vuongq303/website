@@ -91,7 +91,7 @@
       </div>
       <template data-segment-template>{{ segment_row({}, {}, {}, false, can_seek) }}</template>
       {% include 'fragments/voice_picker.html' %}
-      <template data-timeline-state>{{ {'segments': segments, 'speaker_names': character_names, 'voices': catalog, 'voice': default_voice} | tojson }}</template>
+      <template data-timeline-state>{{ {'segments': segments[:40], 'total_segments': segments|length, 'speaker_names': character_names, 'voices': catalog, 'voice': default_voice} | tojson }}</template>
     {% endif %}
   </section>
 {% endif %}

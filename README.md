@@ -41,32 +41,56 @@ Chạy `install.bat` để tạo `.venv`, cài bộ thư viện đã cố địn
 ```powershell
 .\install.bat
 .\check_system.bat
+.\start.bat
 ```
 
-Sau khi cài, mở **VietDub Studio.lnk** trong thư mục dự án. Bạn cũng có thể mở `start.pyw` nếu Windows đã liên kết đuôi `.pyw` với Python. Trình khởi động dùng `pythonw.exe` để hiển thị cửa sổ ứng dụng Edge hoặc Chrome tại `http://127.0.0.1:8000`. `start.bat` vẫn mở cùng ứng dụng, với một thoáng cửa sổ CMD ban đầu có thể xuất hiện do cách Windows mở tệp BAT. Khi cần chạy máy chủ từ terminal và xem chẩn đoán, dùng `start.bat -NoBrowser`.
+`start.bat` chạy server trong một cửa sổ console và hiển thị kết quả kiểm tra khởi động. Khi console báo server sẵn sàng, hãy nhập `http://127.0.0.1:8000` vào trình duyệt. Giữ cửa sổ console mở trong khi sử dụng VietDub.
 
-Cửa sổ ứng dụng mở sau khi Uvicorn phản hồi. Worker bắt đầu khi kết nối MySQL, schema, thư mục lưu trữ, FFmpeg và FFprobe đã qua kiểm tra. Khi các điều kiện này chưa đủ, trang `/system` hiển thị nguyên nhân và cách xử lý.
+Để dùng cổng khác, đặt `VIDEO_TRANSLATOR_PORT` trong `.env`. `VIDEO_TRANSLATOR_HOST` mặc định là `127.0.0.1`, chỉ cho phép truy cập từ máy đang chạy VietDub. Tham số dòng lệnh có hiệu lực cho phiên đang khởi động và được ưu tiên hơn `.env`.
+
+```powershell
+.\start.bat --host 127.0.0.1 --port 8080
+```
+
+Worker bắt đầu khi kết nối MySQL, schema, thư mục lưu trữ, FFmpeg và FFprobe đã qua kiểm tra. Khi các điều kiện này chưa đủ, trang `/system` hiển thị nguyên nhân và cách xử lý.
 
 `download_models.bat` chuẩn bị mô hình AI, tải checkpoint BandIt v2 chính thức `checkpoint-multi.ckpt` và đối chiếu MD5 đã ghim. Dùng `download_models.bat -BanditOnly` để chỉ cài BandIt. Người đã đăng nhập có thể bấm **Cài đặt BandIt** tại `/system`, theo dõi tiến trình và bấm thử lại để dùng phần đã tải. VietDub đánh dấu BandIt sẵn sàng sau khi tách được ba đường của mẫu âm thanh kiểm tra. Với video đã có đường thoại, nhạc và hiệu ứng riêng, dùng `download_models.bat -SkipBandit`. [Mô hình, giấy phép và kiểm tra toàn vẹn](docs/models.md)
 
 Để cập nhật nhóm mô hình giọng đọc và nhận diện người nói, chạy `download_models.bat -TtsOnly`. VietDub ưu tiên VieNeu-TTS v3 Turbo 48 kHz khi đã cài đủ trọng số, sau đó chọn Piper VAIS 1000 medium nếu VieNeu chưa sẵn sàng. Hệ thống tự chọn giọng và nhịp đọc dựa trên lời thoại. [Cài giọng neural và giấy phép](docs/models.md#giọng-việt-neural)
 
-Ứng dụng kiểm tra lại nếu dịch vụ MySQL khởi động muộn. Sau khi sửa giá trị trong `.env`, đóng rồi mở lại ứng dụng để nạp cấu hình mới.
+Ứng dụng kiểm tra lại nếu dịch vụ MySQL khởi động muộn. Sau khi sửa `.env`, dừng server rồi chạy `start.bat` để nạp cấu hình mới.
 
-Đóng cửa sổ VietDub để worker lưu checkpoint và dừng cùng web server và các tiến trình phụ trợ của phiên đó. Có thể yêu cầu dừng bằng `stop.bat` nếu đang chạy từ terminal. `update.bat` cập nhật môi trường cho mã nguồn đang có và khởi động lại phiên đang chạy. `backup.bat` dừng tạm phiên đang chạy, tạo `database.sql` và `media.tar.gz` trong `backups/`, rồi khởi động lại. Để sao lưu, cần `mysqldump` trong `PATH` hoặc `MYSQLDUMP_PATH` trong `.env`.
+Nhấn `Ctrl+C` trong cửa sổ server hoặc chạy `stop.bat` để worker lưu checkpoint và dừng cùng các tiến trình thuộc phiên VietDub. Server tiếp tục chạy khi bạn đóng trang trong trình duyệt. `update.bat` cập nhật môi trường cho mã nguồn đang có. `backup.bat` tạo `database.sql` và `media.tar.gz` trong `backups/`. Nếu có phiên đang chạy, hai lệnh này dừng phiên đó trước khi thực hiện và khởi động lại tại cửa sổ console đã gọi lệnh. Để sao lưu, cần `mysqldump` trong `PATH` hoặc `MYSQLDUMP_PATH` trong `.env`.
 
-Khi cần chạy trực tiếp để gỡ lỗi, dừng phiên VietDub đang được quản lý rồi chạy hai lệnh ở hai cửa sổ terminal riêng. Dừng từng tiến trình bằng `Ctrl+C` trong cửa sổ tương ứng.
+Để chạy trực tiếp từ môi trường Python đã cài, dùng cùng entry point của `start.bat`.
 
 ```powershell
-.\.venv\Scripts\python.exe -m backend.worker
-.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m tools.desktop start
 ```
 
 ### CPU và GPU NVIDIA
 
 `install.bat` kiểm tra `nvidia-smi` để chọn bản PyTorch. `install.bat -Cpu` chọn CPU, `install.bat -Cuda` yêu cầu driver NVIDIA cho CUDA 12.6. Torch và TorchAudio dùng cùng phiên bản 2.8.0. CTranslate2 4.9.2 dùng CUDA 12, cuBLAS và cuDNN 9 cho nhận dạng GPU. Có thể khai báo các thư mục DLL bổ sung bằng `CUDA_DLL_DIRS`, cách nhau bằng dấu chấm phẩy. Ứng dụng phát hiện thiết bị khi chạy và hỗ trợ CPU cho các bước tương thích. Ollama quản lý thiết bị của riêng nó. [PyTorch](https://pytorch.org/get-started/previous-versions/) · [CUDA 12.6](https://docs.nvidia.com/cuda/archive/12.6.0/cuda-toolkit-release-notes/) · [Faster-Whisper và GPU](https://github.com/SYSTRAN/faster-whisper#gpu)
 
-Giữ `VIDEO_WORKER_SLOTS=1` cho máy đơn. Mỗi tiến trình worker chạy một công đoạn tại một thời điểm. Để xử lý song song trên CPU, tăng giới hạn sau khi đo RAM rồi chạy thêm các tiến trình `python -m backend.worker` với cùng database và thư mục dữ liệu. Worker giới hạn số slot theo RAM và chỉ dùng một slot khi phát hiện GPU NVIDIA. `VIDEO_WORKER_STAGE_TIMEOUT` tính theo giây cho từng công đoạn, mặc định 12 giờ.
+### Chế độ hiệu suất
+
+Đặt `VIDEO_PERFORMANCE_MODE` trong `.env`, rồi khởi động lại VietDub.
+
+| Giá trị | Số công đoạn song song tối đa | Cách phân bổ |
+| --- | ---: | --- |
+| `economy` | 1 | Giới hạn tài nguyên và ưu tiên CPU khi tự chọn thiết bị. |
+| `balanced` | 2 | Mặc định. Điều chỉnh theo RAM, VRAM và số tác vụ chờ. |
+| `high` | 4 | Ưu tiên GPU khả dụng và tăng số công đoạn song song trong giới hạn phần cứng. |
+
+`VIDEO_WORKER_SLOTS` là giới hạn bổ sung. Nếu `.env` của bản cài cũ có `VIDEO_WORKER_SLOTS=1`, hãy bỏ dòng đó để chế độ tự quyết định theo tài nguyên. `VIDEO_WORKER_STAGE_TIMEOUT` tính theo giây cho từng công đoạn, mặc định 12 giờ.
+
+Bạn có thể chọn chế độ cho một phiên qua dòng lệnh.
+
+```powershell
+.\start.bat --performance economy
+```
+
+Xem số liệu đo khởi động, sử dụng tài nguyên và xử lý video tại [báo cáo benchmark](docs/benchmark-performance.md).
 
 ## Quy trình xử lý
 
@@ -80,6 +104,12 @@ Có thể tạm dừng, tiếp tục, hủy và thử lại từ trang dự án.
 
 Trong **Bản dịch và dòng thời gian**, bạn có thể dùng giọng tự động, đặt mặc định cho video hoặc chọn giọng cho từng câu và nhóm câu. **Nghe thử** dùng nội dung và thiết lập đang chỉnh. **Tạo lại giọng đoạn này** lưu thiết lập và tạo âm thanh riêng để kiểm tra. Khi xuất, VietDub dùng lại các đoạn giọng đã lưu còn phù hợp.
 
+Worker tự dọn bản âm thanh trung gian hết hạn khi dự án không có tác vụ đang chạy, chờ hoặc tạm dừng. `VIDEO_SPEECH_CACHE_HOURS` đặt tuổi tối thiểu trước khi dọn, mặc định 24 giờ. Các bản âm thanh còn được timeline hoặc kết quả công đoạn sử dụng được giữ lại. Để yêu cầu dọn cache giọng đọc của một dự án, thay mã mẫu bằng mã dự án trong URL.
+
+```powershell
+.\.venv\Scripts\python.exe -m tools.desktop clean-cache --job 0123456789abcdef0123456789abcdef
+```
+
 ## Duy trì dữ liệu và chẩn đoán
 
 - **Cập nhật schema**. Sao lưu MySQL và `VIDEO_TRANSLATOR_DATA` trước khi cập nhật. Ứng dụng áp dụng các migration đã biết trong [database/migrations](database/migrations) và giữ dữ liệu hiện có. Migration `0004` bổ sung các cột thời gian thực thi còn thiếu ở bảng `jobs`. Nếu `/system` báo schema sai, xem cột hoặc ràng buộc được chỉ ra và đối chiếu với schema trước khi sửa.
@@ -87,7 +117,7 @@ Trong **Bản dịch và dòng thời gian**, bạn có thể dùng giọng tự
 - **FFmpeg báo thiếu bộ mã hóa hoặc phụ đề**. Kiểm tra đang dùng bản có `libx264`, `subtitles` với libass và `alimiter`. Bản cài kiểm tra các tính năng này.
 - **Ollama hoặc mô hình chưa sẵn sàng**. Xem `/system`, giữ `OLLAMA_URL` ở máy cục bộ và chạy lại trình tải mô hình nếu cần. Các mô hình được nạp khi công đoạn tương ứng bắt đầu xử lý.
 - **Thiếu dung lượng**. Đổi `VIDEO_TRANSLATOR_DATA` sang ổ còn trống trước khi tạo tác vụ mới. Tác vụ nhiều giờ có thể cần nhiều GB cho các đường WAV và tệp tạm. Sao lưu thư mục hiện có trước khi đổi đường dẫn.
-- **Web hoặc worker không chạy**. Xem **Nhật ký hệ thống** trong phần cài đặt, hoặc đọc các tệp `startup-*.log`, `server-*.log`, `web-*.log` và `worker-*.log` trong `logs/`. Có thể đổi thư mục lưu bằng `VIDEO_TRANSLATOR_LOGS`. `check_system.bat` cũng kiểm tra cổng 8000, GPU, CUDA, RAM, ổ đĩa và quyền thư mục.
+- **Web hoặc worker không chạy**. Xem **Nhật ký hệ thống** trong phần cài đặt, hoặc đọc các tệp `startup-*.log`, `server-*.log`, `web-*.log` và `worker-*.log` trong `logs/`. Có thể đổi thư mục lưu bằng `VIDEO_TRANSLATOR_LOGS`. `check_system.bat` cũng kiểm tra địa chỉ và cổng đã cấu hình, GPU, CUDA, RAM, ổ đĩa và quyền thư mục.
 
 `GET /health` trả HTTP 200 khi web server phản hồi. `GET /ready` trả HTTP 200 khi các điều kiện cơ bản để chạy worker đã sẵn sàng, hoặc 503 cùng chi tiết cần khắc phục. Xem heartbeat của worker và trạng thái mô hình tại `/system`.
 
