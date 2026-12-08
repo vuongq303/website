@@ -153,14 +153,6 @@ def child_options(*, isolated: bool = False) -> dict:
     return {"start_new_session": isolated}
 
 
-def worker_interpreter() -> str:
-    # Start the worker's console interpreter hidden so its multiprocessing
-    # executable (pythonw.exe) is distinct from sys.executable on Windows.
-    # This prevents spawn from substituting the venv's base interpreter.
-    console_python = Path(sys.executable).with_name("python.exe")
-    return str(console_python) if os.name == "nt" and console_python.is_file() else sys.executable
-
-
 @contextmanager
 def local_ollama(*, required: bool = False, wait: bool = True):
     configured = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
@@ -447,7 +439,7 @@ def run_server(host: str, port: int, listener: socket.socket, stopping: threadin
                             env = {**os.environ, "VIDEO_WORKER_STOP_FILE": str(worker_stop), "VIDEO_LOG_RELAY": "1",
                                    "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"}
                             try:
-                                command, env = prepare_child_python([worker_interpreter(), "-m", "backend.worker"], env)
+                                command, env = prepare_child_python([sys.executable, "-m", "backend.worker"], env)
                                 worker = subprocess.Popen(command, cwd=ROOT,
                                                           env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                                           stderr=subprocess.STDOUT, **child_options(isolated=True))

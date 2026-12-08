@@ -101,6 +101,7 @@ _CONTROLS = {
     "pause": ("paused", "Đã tạm dừng. Có thể tiếp tục từ dữ liệu đã lưu."),
     "cancel": ("cancelled", "Đã hủy tác vụ."),
 }
+_PREVIEW_RETRY_STATES = {"failed", "cancelled"}
 
 
 def _record(row):
@@ -778,23 +779,87 @@ class Store:
             workers.append(worker)
         return workers
 
-    def enqueue_preview(self, preview_id, text, voice, rate, pitch, *, owner_id=None):
-        with self.connect() as db:
-            db.execute(
-                """INSERT INTO preview_tasks(id, owner_id, text, voice, rate, pitch, state)
-                   VALUES (%s, %s, %s, %s, %s, %s, 'pending')""",
-                (preview_id, owner_id, text, voice, rate, pitch),
-            )
-            return _record(db.execute("SELECT * FROM preview_tasks WHERE id = %s", (preview_id,)).fetchone())
+    @staticmethod
+    def _insert_preview(db, preview_id, owner_id, text, voice, rate, pitch):
+        db.execute(
+            """INSERT INTO preview_tasks(id, owner_id, text, voice, rate, pitch, state)
+               VALUES (%s, %s, %s, %s, %s, %s, 'pending')""",
+            (preview_id, owner_id, text, voice, rate, pitch),
+        )
 
-    def get_preview(self, preview_id, *, owner_id=None):
+    @staticmethod
+    def _preview(db, preview_id, *, owner_id=None, lock=False):
         query = "SELECT * FROM preview_tasks WHERE id = %s"
         params = [preview_id]
         if owner_id is not None:
             query += " AND owner_id = %s"
             params.append(owner_id)
+        if lock:
+            query += " FOR UPDATE"
+        return _record(db.execute(query, params).fetchone())
+
+    def enqueue_preview(self, preview_id, text, voice, rate, pitch, *, owner_id=None):
         with self.connect() as db:
-            return _record(db.execute(query, params).fetchone())
+            self._insert_preview(db, preview_id, owner_id, text, voice, rate, pitch)
+            return self._preview(db, preview_id)
+
+    def get_preview(self, preview_id, *, owner_id=None):
+        with self.connect() as db:
+            return self._preview(db, preview_id, owner_id=owner_id)
+
+    def get_preview_state(self, preview_id):
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT state, claim_id, COALESCE(lease_until > SYSDATE(6), FALSE) AS leased
+                   FROM preview_tasks WHERE id = %s""",
+                (preview_id,),
+            ).fetchone()
+            if row is not None:
+                row["leased"] = bool(row["leased"])
+            return row
+
+    def preview_claim_active(self, preview_id, claim_id):
+        row = self.get_preview_state(preview_id)
+        return bool(row and row["state"] == "running" and row["leased"] and row["claim_id"] == claim_id)
+
+    def cancel_preview(self, preview_id, *, owner_id):
+        if owner_id is None:
+            return None
+        with self.connect() as db:
+            row = self._preview(db, preview_id, owner_id=owner_id, lock=True)
+            if row is None or row["state"] not in {"pending", "running"}:
+                return row
+            db.execute(
+                """UPDATE preview_tasks SET state = 'cancelled', claim_id = NULL, lease_until = NULL,
+                       error = NULL, updated_at = NOW(6) WHERE id = %s""",
+                (preview_id,),
+            )
+            return self._preview(db, preview_id)
+
+    def invalidate_preview(self, preview_id, *, owner_id, error):
+        if owner_id is None:
+            return None
+        with self.connect() as db:
+            db.execute(
+                """UPDATE preview_tasks SET state = 'failed', error = %s, updated_at = NOW(6)
+                   WHERE id = %s AND owner_id = %s AND state = 'ready'""",
+                (error, preview_id, owner_id),
+            )
+            return self._preview(db, preview_id, owner_id=owner_id)
+
+    def retry_preview(self, preview_id, new_id, *, owner_id):
+        """Return the failed/cancelled task's one replacement, or the current task if retry is inapplicable."""
+        if owner_id is None:
+            return None
+        with self.connect() as db:
+            row = self._preview(db, preview_id, owner_id=owner_id, lock=True)
+            if row is None or row["state"] not in _PREVIEW_RETRY_STATES:
+                return row
+            if row["retry_id"]:
+                return self._preview(db, row["retry_id"], owner_id=owner_id)
+            self._insert_preview(db, new_id, owner_id, row["text"], row["voice"], row["rate"], row["pitch"])
+            db.execute("UPDATE preview_tasks SET retry_id = %s WHERE id = %s", (new_id, preview_id))
+            return self._preview(db, new_id)
 
     def claim_preview(self, claim_id, *, lease_seconds=120):
         with self.connect() as db:
@@ -837,29 +902,44 @@ class Store:
 
     def recover_previews(self, *, max_attempts=3, limit=100):
         with self.connect() as db:
+            # Identify expired rows by the lease index, then lock them by primary key,
+            # in the same order as owner cancellation and worker finalization.
+            candidates = db.execute(
+                """SELECT id FROM preview_tasks FORCE INDEX (preview_tasks_lease)
+                   WHERE state = 'running' AND lease_until <= NOW(6)
+                   ORDER BY lease_until, id LIMIT %s""",
+                (limit,),
+            ).fetchall()
+            if not candidates:
+                return 0
+            identifiers = [row["id"] for row in candidates]
+            placeholders = ", ".join(["%s"] * len(identifiers))
             return db.execute(
-                """UPDATE preview_tasks
+                f"""UPDATE preview_tasks FORCE INDEX (PRIMARY)
                    SET state = IF(attempt >= %s, 'failed', 'pending'),
                        error = IF(attempt >= %s, %s, NULL), claim_id = NULL, lease_until = NULL,
                        available_at = NOW(6), updated_at = NOW(6)
-                   WHERE state = 'running' AND lease_until <= NOW(6) LIMIT %s""",
-                (max_attempts, max_attempts, "Đã hết số lần thử tạo giọng.", limit),
+                   WHERE id IN ({placeholders}) AND state = 'running' AND lease_until <= NOW(6)
+                   ORDER BY id""",
+                (max_attempts, max_attempts, "Đã hết số lần thử tạo giọng.", *identifiers),
             ).rowcount
 
     def stale_previews(self, expire_before, *, limit=100):
         with self.connect() as db:
             return [_record(row) for row in db.execute(
                 """SELECT id, state, updated_at FROM preview_tasks
-                   WHERE state IN ('ready', 'failed') AND updated_at < %s ORDER BY updated_at LIMIT %s""",
+                   WHERE state IN ('ready', 'failed', 'cancelled') AND updated_at < %s ORDER BY updated_at LIMIT %s""",
                 (_db_time(expire_before), limit),
             )]
 
-    def delete_preview(self, preview_id):
+    def delete_preview(self, preview_id, *, expire_before=None):
+        query = "DELETE FROM preview_tasks WHERE id = %s AND state IN ('ready', 'failed', 'cancelled')"
+        params = [preview_id]
+        if expire_before is not None:
+            query += " AND updated_at < %s"
+            params.append(_db_time(expire_before))
         with self.connect() as db:
-            return bool(db.execute(
-                "DELETE FROM preview_tasks WHERE id = %s AND state IN ('ready', 'failed')",
-                (preview_id,),
-            ).rowcount)
+            return bool(db.execute(query, params).rowcount)
 
     def load_timeline(self, job_id, *, owner_id=None, db=None):
         query = "SELECT t.payload FROM job_timelines t JOIN jobs j ON j.id = t.job_id WHERE t.job_id = %s"

@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
 import logging
-import multiprocessing
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
 import socket
+import subprocess
 import sys
 from threading import Event, Lock, Thread
 import time
@@ -26,7 +26,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from .pipeline import execute, following_stage, write_json
 from .runtime_logs import redact
 from .store import Store
-from .system import DATA, MODELS, ORIGINALS, OUTPUT, WORK, ensure_storage, resource_status
+from .system import (
+    CREATE_NO_WINDOW, DATA, MODELS, ORIGINALS, OUTPUT, ROOT, WORK, ensure_storage,
+    prepare_child_python, resource_status, stop_subprocess,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -34,6 +37,9 @@ STORE = Store()
 DB_ERRORS = (pymysql.MySQLError, SQLAlchemyError)
 LEASE_SECONDS = 120
 HEARTBEAT_SECONDS = 10
+CONTROL_POLL_SECONDS = 1
+CONTROL_STOP_GRACE_SECONDS = 3
+TASK_MESSAGE_BYTES = 4096
 PROGRESS_LOG_SECONDS = 5
 GIB = 1024**3
 PERFORMANCE_SLOTS = {"economy": 1, "balanced": 2, "high": 4}
@@ -200,21 +206,47 @@ def _kill_descendants(parent_pid: int) -> None:
         children = psutil.Process(parent_pid).children(recursive=True)
     except (psutil.NoSuchProcess, psutil.AccessDenied):
         return
-    for child in reversed(children):
+    _stop_observed_children(reversed(children))
+
+
+def _stop_observed_children(children) -> None:
+    for child in children:
         try:
             child.kill()
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
 
 
-def _watch_parent(exit_event: Event) -> None:
-    parent = multiprocessing.parent_process()
-    if parent is None:
-        return
-    while not exit_event.wait(1.0):
-        if not parent.is_alive():
+def _observe_children(process: subprocess.Popen, observed: set[psutil.Process]) -> None:
+    try:
+        subject = psutil.Process(process.pid)
+        if subject.ppid() != os.getpid() or process.poll() is not None:
+            return
+        observed.intersection_update(child for child in observed if child.is_running())
+        observed.update(subject.children(recursive=True))
+    except psutil.Error:
+        pass
+
+
+def _watch_child_control(reader_fd: int, stop: Event, done: Event, parent: psutil.Process) -> None:
+    # Wait on the raw file descriptor so forced interpreter shutdown never
+    # tries to flush a Python buffered reader locked by this daemon thread.
+    try:
+        os.read(reader_fd, 1)
+    except OSError:
+        pass
+    stop.set()
+    while not done.is_set():
+        try:
+            alive = parent.is_running() and parent.status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            alive = False
+        except psutil.AccessDenied:
+            alive = True
+        if not alive:
             _kill_descendants(os.getpid())
             os._exit(1)
+        done.wait(0.25)
 
 
 class StageInterrupted(Exception):
@@ -337,6 +369,7 @@ def _execute_stage(job: dict, claim_id: str, stop) -> None:
 def _execute_preview(item: dict, claim_id: str, stop) -> None:
     from .ai import VietnameseTTS
     from .pipeline import log_tts_metrics
+    from .voice_preview import playable_audio, preview_details, synthesize_preview
 
     preview_id = item["id"]
     if not ID_PATTERN.fullmatch(preview_id):
@@ -345,9 +378,11 @@ def _execute_preview(item: dict, claim_id: str, stop) -> None:
     directory = WORK / "previews" / preview_id
     output, failure = directory / "preview.wav", directory / "error.json"
 
-    def check():
+    def check(*, verify_claim=False):
         if stop.is_set():
             raise StageInterrupted("Đã nhận yêu cầu dừng worker.")
+        if verify_claim and not STORE.preview_claim_active(preview_id, claim_id):
+            raise StageInterrupted("Yêu cầu nghe thử đã dừng hoặc hết hạn.")
 
     def progress(message):
         check()
@@ -356,16 +391,19 @@ def _execute_preview(item: dict, claim_id: str, stop) -> None:
         LOGGER.info("Tác vụ giọng đọc %s · %s", preview_id, detail)
 
     try:
-        check()
+        check(verify_claim=True)
         marker = directory / "owner"
         if not marker.is_file() or marker.read_text(encoding="ascii").strip() != str(item["owner_id"]):
             raise RuntimeError("Phiên nghe thử đã hết hạn.")
-        details = _preview_details(directory)
+        details = preview_details(directory)
         action = details.get("action", "preview")
-        if not output.is_file():
+        if action == "install" or not playable_audio(output):
             LOGGER.info("Bắt đầu tác vụ giọng đọc %s (%s).", preview_id, action)
+            temporary = _preview_task_folder(preview_id, claim_id)
+            temporary.mkdir(exist_ok=True)
+            pending_audio = temporary / "preview.wav"
             if action == "regenerate":
-                _regenerate_preview(item, details, output, check, progress)
+                _regenerate_preview(item, details, pending_audio, check, progress)
             else:
                 tts = VietnameseTTS()
                 try:
@@ -375,11 +413,18 @@ def _execute_preview(item: dict, claim_id: str, stop) -> None:
                         (directory / "installed").touch()
                     else:
                         progress("Đang tạo bản nghe thử giọng đọc.")
-                        _synthesize_preview(tts, item, details, output, check)
+                        if synthesize_preview(tts, item, details, pending_audio, check):
+                            (directory / "cache-hit").touch()
+                            progress("Đã dùng lại âm thanh nghe thử từ cache.")
                 finally:
                     log_tts_metrics(tts)
                     tts.close()
-        check()
+            if action != "install":
+                if not playable_audio(pending_audio):
+                    raise RuntimeError("Tệp nghe thử rỗng hoặc hỏng. Hãy thử lại hoặc chọn giọng khác.")
+                check(verify_claim=True)
+                pending_audio.replace(output)
+        check(verify_claim=True)
         failure.unlink(missing_ok=True)
     except StageInterrupted:
         LOGGER.info("Tác vụ giọng đọc %s đã dừng sau %.1f giây.", preview_id, time.monotonic() - started)
@@ -398,30 +443,21 @@ def _execute_preview(item: dict, claim_id: str, stop) -> None:
         LOGGER.info("Tác vụ giọng đọc %s đã sẵn sàng sau %.1f giây.", preview_id, time.monotonic() - started)
 
 
-def _preview_details(directory):
-    try:
-        data = json.loads((directory / "request.json").read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except FileNotFoundError:
-        return {}
+def _preview_task_folder(preview_id: str, claim_id: str) -> Path:
+    return WORK / "previews" / preview_id / f".worker-{claim_id}"
 
 
-def _synthesize_preview(tts, item, details, output, check):
-    from .pipeline import write_speech_preview
-
-    volume = details.get("volume")
-    gain = 1.0 if volume is None else float(volume)
-    raw = output.with_name("preview-source.wav")
-    try:
-        tts.synthesize(item["text"], item["voice"], raw, rate=item["rate"], pitch=item["pitch"],
-                       emotion=details.get("emotion"), check=check)
-        check()
-        if gain == 1.0:
-            raw.replace(output)
-            return
-        write_speech_preview(raw, output, gain, check)
-    finally:
-        raw.unlink(missing_ok=True)
+def _cleanup_preview_task(preview_id: str, claim_id: str, *, cancelled: bool) -> None:
+    if not ID_PATTERN.fullmatch(preview_id) or not ID_PATTERN.fullmatch(claim_id):
+        return
+    temporary = _preview_task_folder(preview_id, claim_id)
+    shutil.rmtree(temporary, ignore_errors=True)
+    if cancelled:
+        for filename in ("preview.wav", "preview-source.wav", "preview.tmp.wav", "installed", "error.json", "cache-hit"):
+            try:
+                (temporary.parent / filename).unlink(missing_ok=True)
+            except OSError:
+                LOGGER.warning("Chưa dọn được tệp tạm nghe thử %s của tác vụ %s.", filename, preview_id)
 
 
 def _regenerate_preview(item, details, output, check, progress):
@@ -445,61 +481,62 @@ def _regenerate_preview(item, details, output, check, progress):
         remake_segment_voice(files, timeline, str(details["segment_id"]), output, check, progress=progress)
 
 
-class _TaskLogPipe:
-    def __init__(self, connection):
-        self.connection = connection
-
-    def write(self, frame: str) -> int:
-        try:
-            self.connection.send_bytes(frame.encode("utf-8", errors="replace"))
-        except OSError:
-            pass  # The task also writes to its own rotating file.
-        return len(frame)
-
-    def flush(self) -> None:
-        pass
-
-
-def _relay_task_logs(connection) -> None:
+def _relay_task_logs(stream) -> None:
     from .runtime_logs import service_logger, stream_process_log
 
-    logger = service_logger("worker-task")
-    with connection:
-        while True:
-            try:
-                frame = connection.recv_bytes()
-            except (EOFError, OSError):
-                return
-            stream_process_log([frame], logger)
+    try:
+        stream_process_log(stream, service_logger("worker-task"))
+    except (OSError, ValueError):
+        pass  # The task also writes to its own rotating file.
 
 
-def _child_main(kind: str, item: dict, claim_id: str, stop, log_pipe=None) -> None:
+def _read_task_request() -> tuple[dict, psutil.Process]:
+    line = sys.stdin.buffer.readline(TASK_MESSAGE_BYTES + 1)
+    if len(line) > TASK_MESSAGE_BYTES or not line.endswith(b"\n"):
+        raise ValueError("Yêu cầu khởi chạy tác vụ không hợp lệ.")
+    request = json.loads(line)
+    if request["kind"] not in {"preview", "stage"} or not all(
+        isinstance(request[key], str) and ID_PATTERN.fullmatch(request[key]) for key in ("id", "claim_id")
+    ):
+        raise ValueError("Định danh tác vụ không hợp lệ.")
+    if request["parent_pid"] != os.getppid():
+        raise ValueError("Tiến trình giám sát tác vụ không hợp lệ.")
+    parent = psutil.Process(request["parent_pid"])
+    if parent.create_time() != request["parent_created"]:
+        raise ValueError("Tiến trình giám sát tác vụ đã thay đổi.")
+    return request, parent
+
+
+def _task_main() -> None:
     from .runtime_logs import configure_log
 
-    if item.get("_performance_mode"):
-        os.environ["VIDEO_PERFORMANCE_MODE"] = item["_performance_mode"]
-    if log_pipe is None:
-        configure_log("worker-task")
-    else:
-        configure_log("worker-task", relay=True, stream=_TaskLogPipe(log_pipe))
-    done = Event()
-    watcher = Thread(target=_watch_parent, args=(done,), name="worker-parent", daemon=True)
-    watcher.start()
+    configure_log("worker-task")
+    stop, done = Event(), Event()
+    request = None
     try:
-        try:
-            if kind == "preview":
+        request, parent = _read_task_request()
+        os.environ["VIDEO_PERFORMANCE_MODE"] = request["performance_mode"]
+        Thread(target=_watch_child_control, args=(sys.stdin.fileno(), stop, done, parent),
+               name="worker-control", daemon=True).start()
+        item_id = request["id"]
+        claim_id = request["claim_id"]
+        if request["kind"] == "preview":
+            item = STORE.get_preview(item_id)
+            if item and item["state"] == "running" and item["claim_id"] == claim_id:
                 _execute_preview(item, claim_id, stop)
-            else:
-                _execute_stage(item, claim_id, stop)
-        finally:
-            done.set()
-            STORE.close()
+        else:
+            stage, generation = request["stage"], request["generation"]
+            if STORE.heartbeat_stage(item_id, stage, generation, claim_id, lease_seconds=LEASE_SECONDS):
+                item = STORE.get(item_id)
+                if item and item["state"] == "running" and item["stage"] == stage:
+                    item.update(generation=generation, attempt=request["attempt"], _auto_device=request["auto_device"])
+                    _execute_stage(item, claim_id, stop)
     except Exception:
-        LOGGER.exception("Tiến trình phụ của tác vụ %s (%s) gặp lỗi.", item["id"], item.get("stage", kind))
+        LOGGER.exception("Tiến trình phụ của tác vụ %s gặp lỗi.", request["id"] if request else "chưa xác định")
         raise SystemExit(1) from None
     finally:
-        if log_pipe is not None:
-            log_pipe.close()
+        done.set()
+        STORE.close()
 
 
 def prune_project_speech_cache(job_id: str, *, minimum_age: float = 86400) -> dict | None:
@@ -518,9 +555,13 @@ def prune_project_speech_cache(job_id: str, *, minimum_age: float = 86400) -> di
 
 
 def _cleanup_temporary_files() -> None:
+    from .voice_preview import prune_preview_cache
+
+    prune_preview_cache()
     now = time.time()
     previews = WORK / "previews"
     preview_age = _integer_env("VIDEO_PREVIEW_TTL_MINUTES", 60, 5, 1440) * 60
+    preview_cutoff = datetime.fromtimestamp(now - preview_age, timezone.utc)
     if previews.is_dir():
         for path in previews.iterdir():
             if not ID_PATTERN.fullmatch(path.name) or not path.is_dir() or path.is_symlink():
@@ -531,7 +572,8 @@ def _cleanup_temporary_files() -> None:
             except FileNotFoundError:
                 continue
             with STORE.connect() as connection, _named_lock(connection, "preview", path.name) as acquired:
-                if acquired and (STORE.delete_preview(path.name) or STORE.get_preview(path.name) is None):
+                if acquired and (STORE.delete_preview(path.name, expire_before=preview_cutoff)
+                                 or STORE.get_preview_state(path.name) is None):
                     shutil.rmtree(path, ignore_errors=True)
 
     cache_age = _integer_env("VIDEO_WORK_CACHE_TTL_HOURS", 72, 1, 720) * 3600
@@ -592,7 +634,7 @@ class Worker:
         self.pool_slot = pool_slot
         marker = os.environ.get("VIDEO_WORKER_STOP_FILE")
         self.marker = Path(marker).expanduser().resolve() if marker else None
-        self.context = multiprocessing.get_context("spawn")
+        self.created = psutil.Process().create_time()
         self.stage_timeout = _integer_env("VIDEO_WORKER_STAGE_TIMEOUT", 43200, 5, 604800)
         self.preview_timeout = _integer_env("VIDEO_WORKER_PREVIEW_TIMEOUT", 180, 5, 3600)
         self.voice_download_timeout = _integer_env("VIDEO_VOICE_DOWNLOAD_TIMEOUT", 1800, 60, 7200)
@@ -649,15 +691,18 @@ class Worker:
 
     def settle_exit(self, kind, item, claim_id, reason):
         attempt = item["attempt"]
-        retry = reason == "shutdown" or attempt < self.max_attempts
+        retry = reason in {"shutdown", "control"} or attempt < self.max_attempts
+        if kind == "preview" and reason == "timeout":
+            retry = False
         messages = {
             "shutdown": "Đã lưu tiến độ để tiếp tục sau khi worker khởi động lại.",
+            "control": "Đã dừng công đoạn theo yêu cầu tạm dừng hoặc hủy.",
             "timeout": "Công đoạn vượt quá thời gian xử lý được cấu hình.",
             "crash": "Tiến trình xử lý đóng đột ngột.",
             "locked": "Công đoạn đang chờ tài nguyên được giải phóng.",
         }
         message = messages[reason]
-        delay = (min(60, 2 ** min(attempt, 6)) if retry else 0) if reason != "shutdown" else 0
+        delay = min(60, 2 ** min(attempt, 6)) if retry and reason not in {"shutdown", "control"} else 0
         state = "queued" if retry else "failed"
         if kind == "preview":
             committed = STORE.finish_preview(
@@ -673,87 +718,214 @@ class Worker:
                 error=None if retry else message, retry_delay=delay,
             )
         if committed:
-            level = logging.INFO if reason in {"shutdown", "locked"} else logging.WARNING if retry else logging.ERROR
+            level = logging.INFO if reason in {"shutdown", "control", "locked"} else logging.WARNING if retry else logging.ERROR
             LOGGER.log(level, "Tác vụ %s · %s · lần %s · %s",
                        item["id"], item.get("stage", kind), attempt, message)
 
-    def watch(self, connection, kind, item, claim_id):
-        stop_child = self.context.Event()
-        item = {**item, "_performance_mode": self.monitor.mode}
-        if kind == "stage":
-            item = {**item, "_auto_device": self.monitor.snapshot["auto_device"]}
-        recv_logs = send_logs = relay = None
-        if os.getenv("VIDEO_LOG_RELAY") == "1" and sys.stdout is not None:
-            recv_logs, send_logs = self.context.Pipe(duplex=False)
-        process = self.context.Process(target=_child_main, args=(kind, item, claim_id, stop_child, send_logs))
-        try:
-            process.start()
-        except OSError:
-            if recv_logs is not None:
-                recv_logs.close()
-            LOGGER.exception("Không khởi chạy được tiến trình của tác vụ %s.", item["id"])
-            self.settle_exit(kind, item, claim_id, "crash")
-            return
-        finally:
-            if send_logs is not None:
-                send_logs.close()
-        if recv_logs is not None:
-            relay = Thread(target=_relay_task_logs, args=(recv_logs,), name="worker-log-relay", daemon=True)
-            relay.start()
+    def _control_reason(self, kind, item, claim_id):
+        if kind == "preview":
+            preview = STORE.get_preview_state(item["id"])
+            if preview and preview["state"] == "cancelled":
+                return "cancelled"
+            if preview and preview["state"] in {"ready", "failed"}:
+                return "finished"
+            if not preview or preview["state"] != "running" or preview["claim_id"] != claim_id or not preview["leased"]:
+                return "claim_lost"
+            return None
+        job = STORE.get(item["id"])
+        if not job or job["state"] != "running" or job["stage"] != item["stage"]:
+            return "finished"
+        return "control" if job.get("control") else None
+
+    def _monitor_child(self, process, writer, observed, connection, kind, item, claim_id):
+        from .voice_preview import preview_details
+
         start = time.monotonic()
         last_renewed = start
         next_heartbeat = start
+        next_control = start
         stopping_at = None
         reason = None
         limit = self.preview_timeout if kind == "preview" else self.stage_timeout
         if kind == "preview":
             try:
-                if _preview_details(WORK / "previews" / item["id"]).get("download"):
+                if preview_details(WORK / "previews" / item["id"]).get("download"):
                     limit = max(limit, self.voice_download_timeout)
             except (OSError, ValueError):
                 pass
-        try:
-            while process.is_alive():
-                now = time.monotonic()
-                if reason is None:
-                    if self.shutdown_requested():
-                        reason = "shutdown"
-                    elif now - start >= limit:
-                        reason = "timeout"
-                    if reason:
-                        stopping_at = now + self.stop_timeout
-                        stop_child.set()
+        while process.poll() is None:
+            now = time.monotonic()
+            poll_control = now >= next_control
+            if poll_control:
+                next_control = now + CONTROL_POLL_SECONDS
+                _observe_children(process, observed)
+            if reason is None:
+                if self.shutdown_requested():
+                    reason = "shutdown"
+                elif now - start >= limit:
+                    reason = "timeout"
+                elif poll_control:
+                    try:
+                        reason = self._control_reason(kind, item, claim_id)
+                    except DB_ERRORS:
+                        pass
 
-                if now >= next_heartbeat:
+                if reason is None and now >= next_heartbeat:
                     next_heartbeat = now + HEARTBEAT_SECONDS
                     try:
-                        # Keep the connection holding execution locks live during long stages.
+                        # Keep the MySQL session holding execution locks alive.
                         connection.execute("SELECT 1").fetchone()
                         connection.commit()
-                        if not self.renew_claim(kind, item, claim_id):
-                            process.join(timeout=0.5)
-                            break
-                        last_renewed = now
-                        self.heartbeat("stopping" if reason == "shutdown" else "running", kind, item)
+                        if self.renew_claim(kind, item, claim_id):
+                            last_renewed = now
+                            self.heartbeat("running", kind, item)
+                        else:
+                            reason = self._control_reason(kind, item, claim_id) or "claim_lost"
                     except DB_ERRORS:
                         if now - last_renewed >= LEASE_SECONDS - HEARTBEAT_SECONDS:
-                            break
+                            reason = "claim_lost"
 
-                if stopping_at is not None and now >= stopping_at:
-                    break
-                process.join(timeout=0.2)
-        finally:
-            if process.is_alive():
-                stop_child.set()
-                _kill_descendants(process.pid)
-                process.kill()
-            process.join(timeout=5)
-            exit_code = process.exitcode
-            process.close()
-            if relay is not None:
-                relay.join(timeout=2)
+                if reason is not None:
+                    writer.close()
+                    grace = (self.stop_timeout if reason == "shutdown" else
+                             min(self.stop_timeout, CONTROL_STOP_GRACE_SECONDS))
+                    stopping_at = now + grace
+
+            if stopping_at is not None and now >= stopping_at:
+                break
+            try:
+                process.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                pass
+        return reason
+
+    def watch(self, connection, kind, item, claim_id):
+        request = {
+            "kind": kind, "id": item["id"], "claim_id": claim_id, "parent_pid": os.getpid(),
+            "parent_created": self.created, "performance_mode": self.monitor.mode,
+        }
+        if kind == "stage":
+            request.update(stage=item["stage"], generation=item["generation"], attempt=item["attempt"],
+                           auto_device=self.monitor.snapshot["auto_device"])
+        payload = json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
+        if len(payload) > TASK_MESSAGE_BYTES:
+            raise ValueError("Thông tin khởi chạy tác vụ vượt giới hạn của worker.")
+        command, environment = prepare_child_python([sys.executable, "-u", "-m", "backend.worker", "--task"])
+        with ExitStack() as handles:
+            try:
+                process = subprocess.Popen(
+                    command, cwd=ROOT, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW, bufsize=0,
+                )
+            except OSError:
+                LOGGER.exception("Không khởi chạy được tiến trình của tác vụ %s.", item["id"])
+                self.settle_exit(kind, item, claim_id, "crash")
+                return
+            writer = handles.enter_context(process.stdin)
+            stream = handles.enter_context(process.stdout)
+            relay = Thread(target=_relay_task_logs, args=(stream,), name="worker-log-relay", daemon=True)
+            started = time.monotonic()
+            observed = set()
+            try:
+                relay.start()
+                LOGGER.debug("Đã khởi chạy tiến trình %s cho tác vụ %s.", process.pid, item["id"])
+                try:
+                    if writer.write(payload) != len(payload):
+                        raise OSError("Chưa gửi đầy đủ thông tin khởi chạy tiến trình.")
+                except OSError:
+                    LOGGER.exception("Không gửi được thông tin cho tiến trình của tác vụ %s.", item["id"])
+                    reason = "crash"
+                else:
+                    reason = self._monitor_child(process, writer, observed, connection, kind, item, claim_id)
+            finally:
+                try:
+                    writer.close()
+                except OSError:
+                    pass
+                if process.poll() is None:
+                    LOGGER.warning("Buộc dừng tiến trình %s của tác vụ %s.", process.pid, item["id"])
+                    try:
+                        stop_subprocess(process)
+                    except (OSError, subprocess.TimeoutExpired):
+                        LOGGER.exception("Không thể xác nhận tiến trình %s của tác vụ %s đã dừng.",
+                                         process.pid, item["id"])
+                _stop_observed_children(observed)
+                exit_code = process.poll()
+                if relay.ident is not None:
+                    relay.join(timeout=2)
+        if exit_code is None:
+            return  # Keep the execution lease from being reassigned immediately.
+        if kind == "preview":
+            cancelled = reason == "cancelled"
+            state = None
+            try:
+                state = STORE.get_preview_state(item["id"])
+                cancelled = cancelled or (state is not None and state["state"] == "cancelled")
+            except DB_ERRORS:
+                pass
+            _cleanup_preview_task(item["id"], claim_id, cancelled=cancelled)
+            if cancelled:
+                LOGGER.info("Đã hủy tác vụ nghe thử %s và thu hồi tiến trình %s sau %.2f giây.",
+                            item["id"], process.pid, time.monotonic() - started)
+                return
+            if reason is None and state and state["state"] == "running" and state["claim_id"] == claim_id:
+                reason = "crash"
+        elif reason is None and exit_code == 0:
+            job = STORE.get(item["id"])
+            if job and job["state"] == "running" and job["stage"] == item["stage"]:
+                reason = "control" if job.get("control") else "crash"
+        if reason in {"cancelled", "claim_lost", "finished"}:
+            return
         if reason is not None or exit_code != 0:
             self.settle_exit(kind, item, claim_id, reason or "crash")
+
+    def _restore_preview_cache(self, item, claim_id) -> bool:
+        from .ai import AIError
+        from .voice_preview import preview_details, reuse_cached_preview
+
+        preview_id = item["id"]
+        if not ID_PATTERN.fullmatch(preview_id):
+            return False
+        temporary = _preview_task_folder(preview_id, claim_id)
+        directory = temporary.parent
+        marker = directory / "owner"
+
+        def check():
+            if self.shutdown_requested() or not STORE.preview_claim_active(preview_id, claim_id):
+                raise StageInterrupted("Yêu cầu nghe thử đã dừng hoặc hết hạn.")
+
+        cancelled = False
+        try:
+            if not marker.is_file() or marker.read_text(encoding="ascii").strip() != str(item["owner_id"]):
+                return False
+            details = preview_details(directory)
+            if details.get("action", "preview") != "preview":
+                return False
+            temporary.mkdir(exist_ok=True)
+            pending = temporary / "preview.wav"
+            if not reuse_cached_preview(item, details, pending, check):
+                return False
+            check()
+            pending.replace(directory / "preview.wav")
+            (directory / "cache-hit").touch()
+            (directory / "error.json").unlink(missing_ok=True)
+            if STORE.finish_preview(preview_id, claim_id, "ready"):
+                LOGGER.info("Đã dùng lại âm thanh nghe thử %s từ cache.", preview_id)
+            else:
+                state = STORE.get_preview_state(preview_id)
+                cancelled = bool(state and state["state"] == "cancelled")
+            return True
+        except StageInterrupted:
+            if self.shutdown_requested():
+                self.settle_exit("preview", item, claim_id, "shutdown")
+            else:
+                state = STORE.get_preview_state(preview_id)
+                cancelled = bool(state and state["state"] == "cancelled")
+            return True
+        except (AIError, OSError, ValueError):
+            return False  # The isolated task can proceed normally if cache data is inaccessible.
+        finally:
+            _cleanup_preview_task(preview_id, claim_id, cancelled=cancelled)
 
     def _poll(self):
         next_idle = 0.0
@@ -793,7 +965,7 @@ class Worker:
             with _named_lock(connection, scope, item["id"]) as acquired:
                 if not acquired:
                     self.settle_exit(kind, item, claim_id, "locked")
-                else:
+                elif kind != "preview" or not self._restore_preview_cache(item, claim_id):
                     self.watch(connection, kind, item, claim_id)
             return True
 
@@ -833,13 +1005,6 @@ class Worker:
 
 
 def main():
-    multiprocessing.freeze_support()
-    if os.name == "nt" and not getattr(sys, "frozen", False):
-        # Windows spawn calls CreateProcess without CREATE_NO_WINDOW. A GUI
-        # interpreter keeps these otherwise-detached stage workers console-free.
-        windowless_python = Path(sys.executable).with_name("pythonw.exe")
-        if windowless_python.is_file():
-            multiprocessing.set_executable(windowless_python)
     from .runtime_logs import configure_log
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -859,4 +1024,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--task"]:
+        _task_main()
+    else:
+        main()

@@ -62,12 +62,6 @@ Worker bắt đầu khi kết nối MySQL, schema, thư mục lưu trữ, FFmpeg
 
 Nhấn `Ctrl+C` trong cửa sổ server hoặc chạy `stop.bat` để worker lưu checkpoint và dừng cùng các tiến trình thuộc phiên VietDub. Server tiếp tục chạy khi bạn đóng trang trong trình duyệt. `update.bat` cập nhật môi trường cho mã nguồn đang có. `backup.bat` tạo `database.sql` và `media.tar.gz` trong `backups/`. Nếu có phiên đang chạy, hai lệnh này dừng phiên đó trước khi thực hiện và khởi động lại tại cửa sổ console đã gọi lệnh. Để sao lưu, cần `mysqldump` trong `PATH` hoặc `MYSQLDUMP_PATH` trong `.env`.
 
-Để chạy trực tiếp từ môi trường Python đã cài, dùng cùng entry point của `start.bat`.
-
-```powershell
-.\.venv\Scripts\python.exe -m tools.desktop start
-```
-
 ### CPU và GPU NVIDIA
 
 `install.bat` kiểm tra `nvidia-smi` để chọn bản PyTorch. `install.bat -Cpu` chọn CPU, `install.bat -Cuda` yêu cầu driver NVIDIA cho CUDA 12.6. Torch và TorchAudio dùng cùng phiên bản 2.8.0. CTranslate2 4.9.2 dùng CUDA 12, cuBLAS và cuDNN 9 cho nhận dạng GPU. Có thể khai báo các thư mục DLL bổ sung bằng `CUDA_DLL_DIRS`, cách nhau bằng dấu chấm phẩy. Ứng dụng phát hiện thiết bị khi chạy và hỗ trợ CPU cho các bước tương thích. Ollama quản lý thiết bị của riêng nó. [PyTorch](https://pytorch.org/get-started/previous-versions/) · [CUDA 12.6](https://docs.nvidia.com/cuda/archive/12.6.0/cuda-toolkit-release-notes/) · [Faster-Whisper và GPU](https://github.com/SYSTRAN/faster-whisper#gpu)
@@ -104,6 +98,10 @@ Có thể tạm dừng, tiếp tục, hủy và thử lại từ trang dự án.
 
 Trong **Bản dịch và dòng thời gian**, bạn có thể dùng giọng tự động, đặt mặc định cho video hoặc chọn giọng cho từng câu và nhóm câu. **Nghe thử** dùng nội dung và thiết lập đang chỉnh. **Tạo lại giọng đoạn này** lưu thiết lập và tạo âm thanh riêng để kiểm tra. Khi xuất, VietDub dùng lại các đoạn giọng đã lưu còn phù hợp.
 
+Bạn có thể **Hủy** yêu cầu nghe thử khi đang chờ hoặc đang xử lý và **Thử lại** sau lỗi hoặc khi đã hủy. Mỗi lần thử lại có mã tác vụ mới. API trạng thái dùng `queued`, `processing`, `completed`, `failed` và `cancelled`. Bản nghe thử chỉ chuyển sang `completed` khi MySQL đã ghi nhận kết quả và WAV qua kiểm tra. Cài mô hình trả riêng `action: install` khi hoàn tất.
+
+Worker dùng lại WAV nghe thử của cùng tài khoản khi văn bản, giọng, phiên bản mô hình và các thiết lập âm thanh khớp. `VIDEO_WORKER_PREVIEW_TIMEOUT` giới hạn lượt tạo giọng theo giây, mặc định 180. Khi cần tải mô hình, giới hạn dùng thêm `VIDEO_VOICE_DOWNLOAD_TIMEOUT`. [Kiểm thử nghe thử giọng](docs/benchmarks/voice-preview.md)
+
 Worker tự dọn bản âm thanh trung gian hết hạn khi dự án không có tác vụ đang chạy, chờ hoặc tạm dừng. `VIDEO_SPEECH_CACHE_HOURS` đặt tuổi tối thiểu trước khi dọn, mặc định 24 giờ. Các bản âm thanh còn được timeline hoặc kết quả công đoạn sử dụng được giữ lại. Để yêu cầu dọn cache giọng đọc của một dự án, thay mã mẫu bằng mã dự án trong URL.
 
 ```powershell
@@ -112,7 +110,7 @@ Worker tự dọn bản âm thanh trung gian hết hạn khi dự án không có
 
 ## Duy trì dữ liệu và chẩn đoán
 
-- **Cập nhật schema**. Sao lưu MySQL và `VIDEO_TRANSLATOR_DATA` trước khi cập nhật. Ứng dụng áp dụng các migration đã biết trong [database/migrations](database/migrations) và giữ dữ liệu hiện có. Migration `0004` bổ sung các cột thời gian thực thi còn thiếu ở bảng `jobs`. Nếu `/system` báo schema sai, xem cột hoặc ràng buộc được chỉ ra và đối chiếu với schema trước khi sửa.
+- **Cập nhật schema**. Sao lưu MySQL và `VIDEO_TRANSLATOR_DATA` trước khi cập nhật. Ứng dụng áp dụng các migration đã biết trong [database/migrations](database/migrations) và giữ dữ liệu hiện có. Migration `0005` bổ sung trạng thái hủy và mã yêu cầu thử lại cho bảng `preview_tasks`. Nếu `/system` báo schema sai, xem cột hoặc ràng buộc được chỉ ra và đối chiếu với schema trước khi sửa.
 - **MySQL báo lỗi**. `check_system.bat` dùng `SELECT 1` và kiểm tra schema để phân biệt lỗi cổng dịch vụ, kết nối, tài khoản, database, bảng, quyền và cấu trúc. Cập nhật `.env` rồi khởi động lại ứng dụng để nạp cấu hình mới.
 - **FFmpeg báo thiếu bộ mã hóa hoặc phụ đề**. Kiểm tra đang dùng bản có `libx264`, `subtitles` với libass và `alimiter`. Bản cài kiểm tra các tính năng này.
 - **Ollama hoặc mô hình chưa sẵn sàng**. Xem `/system`, giữ `OLLAMA_URL` ở máy cục bộ và chạy lại trình tải mô hình nếu cần. Các mô hình được nạp khi công đoạn tương ứng bắt đầu xử lý.

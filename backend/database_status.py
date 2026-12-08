@@ -246,17 +246,23 @@ def _check_schema(db):
     if issues:
         return _status("schema_mismatch", issues)
 
-    for table in metadata.sorted_tables:
-        issues.extend(_table_issues(table, inspector))
+    migrations_table = metadata.tables["schema_migrations"]
+    issues = _table_issues(migrations_table, inspector)
     if issues:
         return _status("schema_mismatch", issues[:20])
 
     applied = {row["version"] for row in db.execute("SELECT version FROM schema_migrations")}
     required = migration_files().keys()
-    if pending := sorted(required - applied):
-        return _status("migrations_pending", [f"Migration {version:04}" for version in pending])
     if applied - required:
         return _status("schema_mismatch", ["Database đã áp dụng migration của một phiên bản ứng dụng mới hơn."])
+    if pending := sorted(required - applied):
+        return _status("migrations_pending", [f"Migration {version:04}" for version in pending])
+
+    for table in metadata.sorted_tables:
+        if table is not migrations_table:
+            issues.extend(_table_issues(table, inspector))
+    if issues:
+        return _status("schema_mismatch", issues[:20])
     if db.execute("SELECT @@global.read_only AS enabled").fetchone()["enabled"]:
         return _status("permission_denied")
 

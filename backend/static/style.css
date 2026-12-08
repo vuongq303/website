@@ -519,7 +519,9 @@ input[type=range]:disabled { opacity: .4; }
 .segment-voice-actions, .segment-voice-result, .segment-extra .tts-preview { grid-column: 1 / -1; }
 .segment-extra [data-line-field=emotion], .voice-picker input[type=search], .voice-picker select { width: 100%; min-width: 0; min-height: 34px; padding: 6px 7px; color: inherit; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
 .segment-extra .tts-preview { max-width: 520px; }
-.segment-voice-result { margin: 0; padding: 0; }
+.segment-voice-result { display: flex; align-items: baseline; flex-wrap: wrap; gap: 7px; margin: 0; color: var(--muted-strong); font-size: 12px; }
+.timeline-active-voice { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 7px; }
+.timeline-active-voice .feed-note { margin: 0; }
 .voice-picker { width: min(620px, calc(100vw - 28px)); max-height: min(710px, calc(100dvh - 28px)); background: var(--panel); color: inherit; }
 .voice-picker::backdrop { background: #0f091db5; }
 .voice-picker-header, .voice-picker-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 8px; }

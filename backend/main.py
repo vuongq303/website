@@ -36,6 +36,7 @@ from .store import Store
 from .system import (
     ORIGINALS, OUTPUT, ROOT, WORK, check_storage, health, resource_status,
 )
+from .voice_preview import playable_audio, preview_details
 from .web_address import browser_origins, configured_host, configured_port
 
 LOGGER = logging.getLogger(__name__)
@@ -112,6 +113,8 @@ class VoicePreview(StrictModel):
     text: str = Field(min_length=1, max_length=500)
     rate: float = Field(1, ge=0.5, le=2)
     pitch: float = Field(0, ge=-12, le=12)
+    volume: float = Field(1, ge=0, le=2)
+    emotion: str | None = Field(None, max_length=40)
 
 
 class SegmentVoicePreview(StrictModel):
@@ -528,15 +531,17 @@ def catalog_voice(voice, inventory):
 @app.post("/api/voices/preview", status_code=202)
 def preview_voice(body: VoicePreview, user: CurrentUser):
     record = catalog_voice(body.voice, voice_catalog())
+    validate_voice_emotion(record, body.emotion)
     return enqueue_voice_preview(user, body.text, body.voice, body.rate, body.pitch,
-                                 details={"download": not record["available"]})
+                                 details={"download": not record["available"], "volume": body.volume,
+                                          "emotion": body.emotion})
 
 
 @app.post("/api/voices/install", status_code=202)
 def install_voice(body: VoiceInstall, user: CurrentUser):
     record = catalog_voice(body.voice, voice_catalog())
     if record["available"]:
-        return {"status": "ready", "voice": body.voice}
+        return {"status": "completed", "action": "install", "voice": body.voice}
     return enqueue_voice_preview(user, "Chuẩn bị mô hình giọng đọc", body.voice, 1, 0,
                                  details={"action": "install", "download": True})
 
@@ -560,10 +565,13 @@ def effective_voice(timeline, line, options, inventory):
     if not voice:
         raise HTTPException(409, "Chọn một giọng có thể tải, hoặc chạy download_models.bat -TtsOnly.")
     record = catalog_voice(voice, inventory)
-    emotion = line.get("emotion")
+    validate_voice_emotion(record, line.get("emotion"))
+    return record
+
+
+def validate_voice_emotion(record, emotion):
     if emotion and emotion != "neutral" and emotion not in {option["id"] for option in record.get("emotion_options", [])}:
         raise HTTPException(422, "Giọng đã chọn chưa hỗ trợ tùy chọn cảm xúc này.")
-    return record
 
 
 @app.post("/api/jobs/{job_id}/voices/preview", status_code=202)
@@ -601,20 +609,38 @@ def regenerate_segment_voice(job_id: str, body: RegenerateVoice, user: CurrentUs
     })
 
 
-def enqueue_voice_preview(user, text, voice, rate, pitch, *, details):
-    require_processing()
-    preview_id = uuid4().hex
+def prepare_preview_request(preview_id, owner_id, details):
     directory = WORK / "previews" / preview_id
     directory.mkdir(parents=True, exist_ok=False)
     try:
-        (directory / "owner").write_text(str(user["id"]), encoding="ascii")
+        (directory / "owner").write_text(str(owner_id), encoding="ascii")
         (directory / "request.json").write_text(json.dumps(details, ensure_ascii=False), encoding="utf-8")
-        STORE.enqueue_preview(preview_id, text, voice, rate, pitch, owner_id=user["id"])
-    except Exception as exc:
-        LOGGER.warning("Could not dispatch preview: %s", type(exc).__name__)
+    except (OSError, ValueError):
+        discard_preview_request(directory)
+        raise
+    return directory
+
+
+def discard_preview_request(directory):
+    try:
         (directory / "owner").unlink(missing_ok=True)
         (directory / "request.json").unlink(missing_ok=True)
         directory.rmdir()
+    except OSError:
+        LOGGER.warning("Không thể dọn thư mục yêu cầu nghe thử chưa được xếp hàng.", exc_info=True)
+
+
+def enqueue_voice_preview(user, text, voice, rate, pitch, *, details):
+    require_processing()
+    preview_id = uuid4().hex
+    directory = None
+    try:
+        directory = prepare_preview_request(preview_id, user["id"], details)
+        STORE.enqueue_preview(preview_id, text, voice, rate, pitch, owner_id=user["id"])
+    except Exception as exc:
+        LOGGER.exception("Không thể đưa yêu cầu nghe thử vào hàng đợi.")
+        if directory is not None:
+            discard_preview_request(directory)
         raise HTTPException(503, "Hàng đợi nghe thử chưa sẵn sàng.") from exc
     return {"id": preview_id, "status": "queued"}
 
@@ -631,32 +657,87 @@ def owned_preview(preview_id, user):
 @app.get("/api/voices/preview/{preview_id}")
 def preview_status(preview_id: str, user: CurrentUser):
     preview, directory = owned_preview(preview_id, user)
-    if (directory / "preview.wav").is_file():
-        return {"status": "ready", "url": f"/api/voices/preview/{preview_id}/audio"}
-    error_path = directory / "error.json"
-    if error_path.is_file():
-        error = json.loads(error_path.read_text(encoding="utf-8"))
-        return {"status": "failed", "error": safe_log(error.get("error"))}
-    if preview["state"] in {"failed", "expired"}:
-        return {"status": "failed", "error": safe_log(preview.get("error")) or "Bản nghe thử không còn sẵn sàng."}
-    if preview["state"] == "ready" and (directory / "installed").is_file():
-        return {"status": "ready", "voice": preview["voice"]}
-    if preview["state"] == "running" and (directory / "progress.json").is_file():
+    return public_preview(preview, directory)
+
+
+def public_preview(preview, directory):
+    identifier, state = preview["id"], preview["state"]
+    result = {"id": identifier, "voice": preview["voice"]}
+    if state == "pending":
+        return {**result, "status": "queued"}
+    if state == "cancelled":
+        return {**result, "status": "cancelled", "message": "Đã hủy yêu cầu tạo giọng."}
+    if state == "running":
+        message = "Worker đang xử lý yêu cầu giọng đọc."
         try:
             progress = json.loads((directory / "progress.json").read_text(encoding="utf-8"))
-            return {"status": "working", "message": safe_log(progress.get("message"))}
+            if isinstance(progress, dict):
+                message = safe_log(progress.get("message")) or message
         except (OSError, ValueError):
-            pass
-    return {"status": "queued"}
+            LOGGER.debug("Chưa đọc được cập nhật tiến độ của yêu cầu giọng đọc %s.", identifier)
+        return {**result, "status": "processing", "message": message}
+    if state == "ready":
+        if (directory / "installed").is_file():
+            return {**result, "status": "completed", "action": "install"}
+        if playable_audio(directory / "preview.wav"):
+            return {**result, "status": "completed", "url": f"/api/voices/preview/{identifier}/audio",
+                    "cached": (directory / "cache-hit").is_file()}
+        message = "Tệp WAV của bản nghe thử không còn tồn tại hoặc không phát được. Hãy thử tạo lại."
+        STORE.invalidate_preview(identifier, owner_id=preview["owner_id"], error=message)
+        LOGGER.warning("Bản nghe thử %s đã lưu trạng thái hoàn tất nhưng WAV không phát được.", identifier)
+        return {**result, "status": "failed", "error": message}
+    return {**result, "status": "failed",
+            "error": safe_log(preview.get("error")) or "Bản nghe thử không còn sẵn sàng."}
 
 
-@app.get("/api/voices/preview/{preview_id}/audio")
+@app.post("/api/voices/preview/{preview_id}/cancel")
+def cancel_voice_preview(preview_id: str, user: CurrentUser):
+    uploads.validate_id(preview_id, "Không tìm thấy bản nghe thử.")
+    preview = STORE.cancel_preview(preview_id, owner_id=user["id"])
+    if preview is None:
+        raise HTTPException(404, "Không tìm thấy bản nghe thử.")
+    return public_preview(preview, WORK / "previews" / preview_id)
+
+
+@app.post("/api/voices/preview/{preview_id}/retry", status_code=202)
+def retry_voice_preview(preview_id: str, user: CurrentUser):
+    require_processing()
+    preview, original = owned_preview(preview_id, user)
+    state = public_preview(preview, original)["status"]
+    if state not in {"failed", "cancelled"}:
+        raise HTTPException(409, "Chỉ có thể thử lại yêu cầu giọng đọc đã lỗi hoặc bị hủy.")
+    if not (original / "request.json").is_file():
+        raise HTTPException(410, "Yêu cầu cũ đã hết hạn. Hãy tạo bản nghe thử mới.")
+    try:
+        details = preview_details(original)
+    except (OSError, ValueError) as exc:
+        LOGGER.warning("Không thể đọc thiết lập để thử lại %s.", preview_id, exc_info=True)
+        raise HTTPException(409, "Thiết lập của yêu cầu cũ không đọc được. Hãy tạo bản nghe thử mới.") from exc
+    replacement = uuid4().hex
+    directory = None
+    try:
+        directory = prepare_preview_request(replacement, user["id"], details)
+        result = STORE.retry_preview(preview_id, replacement, owner_id=user["id"])
+    except Exception as exc:
+        LOGGER.exception("Không thể thử lại yêu cầu giọng đọc %s.", preview_id)
+        if directory is not None:
+            discard_preview_request(directory)
+        raise HTTPException(503, "Hàng đợi nghe thử chưa sẵn sàng.") from exc
+    if result is None or result["id"] != replacement:
+        discard_preview_request(directory)
+    if result is None:
+        raise HTTPException(404, "Không tìm thấy bản nghe thử.")
+    if result["id"] == preview_id:
+        raise HTTPException(409, "Trạng thái yêu cầu đã đổi. Hãy kiểm tra lại bản nghe thử.")
+    return public_preview(result, WORK / "previews" / result["id"])
+
+
+@app.api_route("/api/voices/preview/{preview_id}/audio", methods=["GET", "HEAD"])
 def preview_audio(preview_id: str, user: CurrentUser):
-    _, directory = owned_preview(preview_id, user)
-    path = directory / "preview.wav"
-    if not path.is_file():
+    preview, directory = owned_preview(preview_id, user)
+    if "url" not in public_preview(preview, directory):
         raise HTTPException(404, "Bản nghe thử chưa sẵn sàng.")
-    return FileResponse(path, media_type="audio/wav")
+    return FileResponse(directory / "preview.wav", media_type="audio/wav")
 
 
 @app.post("/api/uploads", status_code=201)

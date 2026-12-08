@@ -1,4 +1,4 @@
-import { request } from './http.js';
+import { request, RequestError } from './http.js';
 import { createVoicePicker } from './voice_picker.js';
 
 const PAGE_SIZE = 40;
@@ -29,18 +29,74 @@ function wait(milliseconds, signal) {
   });
 }
 
-async function awaitVoiceTask(task, signal, timeout) {
-  if (task.status === 'ready') return task;
-  if (!/^[a-f0-9]{32}$/.test(task.id)) throw new Error('Máy chủ trả về mã tác vụ giọng nói không hợp lệ.');
-  const statusPath = `/api/voices/preview/${task.id}`;
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    await wait(1300, signal);
-    const status = await request(statusPath, { signal });
-    if (status.status === 'ready') return { ...status, audio: `${statusPath}/audio` };
-    if (status.status === 'failed') throw new Error(status.error || 'Tác vụ giọng nói thất bại.');
+const voiceStates = {
+  submitting: ['Đang gửi yêu cầu', 'check-unknown'],
+  queued: ['Đang chờ', 'check-unknown'],
+  processing: ['Đang xử lý', 'check-warning'],
+  completed: ['Hoàn tất', 'check-pass'],
+  failed: ['Thất bại', 'check-failed'],
+  cancelled: ['Đã hủy', 'check-unknown'],
+};
+const activeVoiceStates = new Set(['queued', 'processing']);
+const retryVoiceStates = new Set(['failed', 'cancelled']);
+const terminalVoiceStates = new Set(['completed', ...retryVoiceStates]);
+
+function voiceTaskPath(id) {
+  if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) {
+    throw new Error('Máy chủ trả về mã tác vụ giọng nói không hợp lệ.');
   }
-  throw new Error('Máy chủ vẫn đang xử lý. Hãy thử lại sau.');
+  return `/api/voices/preview/${id}`;
+}
+
+function taskSnapshot(task) {
+  const status = task.status === 'ready' ? 'completed' : task.status;
+  if (!activeVoiceStates.has(status) && !terminalVoiceStates.has(status)) {
+    throw new Error('Máy chủ trả về trạng thái giọng nói không hợp lệ.');
+  }
+  return { ...task, status };
+}
+
+async function awaitVoiceTask(task, signal, onUpdate) {
+  let current = taskSnapshot(task);
+  let retryDelay = 1100;
+  while (activeVoiceStates.has(current.status)) {
+    onUpdate(current);
+    await wait(retryDelay, signal);
+    let response;
+    try {
+      response = await request(voiceTaskPath(task.id), { signal });
+    } catch (error) {
+      if (signal.aborted) throw error;
+      if (!(error instanceof RequestError)) throw new Error('Máy chủ trả về dữ liệu giọng nói không hợp lệ.');
+      if (error.status && error.status < 500 && error.status !== 429) throw error;
+      current = { ...current, message: 'Tạm thời chưa đọc được tiến trình. Đang kết nối lại.' };
+      retryDelay = 3000;
+      continue;
+    }
+    current = taskSnapshot(response);
+    retryDelay = 1100;
+  }
+  return current;
+}
+
+function taskMessage(task) {
+  return task.error || task.message || ({
+    queued: 'Máy chủ đã nhận tác vụ và đang chờ worker.',
+    processing: 'Đang tạo âm thanh trên máy chủ.',
+    cancelled: 'Máy chủ đã hủy tác vụ.',
+    failed: 'Không tạo được âm thanh. Bạn có thể thử lại.',
+  })[task.status] || '';
+}
+
+function audioUrl(taskId, url) {
+  if (typeof url !== 'string' || !url) return null;
+  const expected = new URL(`${voiceTaskPath(taskId)}/audio`, location.href);
+  try {
+    const target = new URL(url, location.href);
+    return target.origin === expected.origin && target.pathname === expected.pathname ? target.href : null;
+  } catch {
+    return null;
+  }
 }
 
 function validateSpeech(line) {
@@ -71,7 +127,7 @@ export function initializeTimeline(root, memory = {}) {
   const elements = {};
   for (const name of ['save-timeline', 'timeline-error', 'segment-list', 'segment-template', 'timeline-search',
     'warning-only', 'timeline-empty', 'timeline-pages', 'page-number', 'voice-status', 'batch-voice',
-    'project-voice', 'selection-count', 'select-page']) {
+    'project-voice', 'selection-count', 'select-page', 'active-voice', 'active-voice-message']) {
     elements[name] = root.querySelector(`[data-${name}]`);
   }
   const saveButton = elements['save-timeline'];
@@ -208,21 +264,57 @@ export function initializeTimeline(root, memory = {}) {
     const current = audioRequest?.id === id ? audioRequest : null;
     const preview = row.querySelector('[data-voice-preview]');
     const regenerate = row.querySelector('[data-voice-regenerate]');
+    const cancel = row.querySelector('[data-voice-cancel]');
+    const retry = row.querySelector('[data-voice-retry]');
     preview.disabled = regenerate.disabled = Boolean(audioRequest);
-    preview.textContent = current?.kind === 'preview' ? 'Đang chuẩn bị nghe thử…' : 'Nghe thử giọng';
+    preview.textContent = current?.kind === 'preview' ? 'Đang nghe thử…' : 'Nghe thử giọng';
     regenerate.textContent = current?.kind === 'regenerate' ? 'Đang tạo lại giọng…' : 'Tạo lại giọng đoạn này';
-    const result = audioResults.get(id);
-    const playable = result && result.fingerprint === fingerprint(line);
+    const saved = audioResults.get(id);
+    const result = saved?.fingerprint === fingerprint(line) ? saved : null;
+    const shown = current || result;
     const status = row.querySelector('[data-line-voice-result]');
-    status.hidden = !current && !playable;
-    status.textContent = current?.message || (playable && result.message) || '';
-    const audio = row.querySelector('[data-voice-audio]');
-    audio.hidden = !playable;
-    if (playable) {
-      if (audio.getAttribute('src') !== result.url) audio.src = result.url;
+    status.hidden = !shown;
+    if (shown) {
+      const [label, style] = voiceStates[shown.status];
+      const badge = status.querySelector('[data-voice-task-state]');
+      badge.className = `check-badge ${style}`;
+      if (badge.textContent !== label) badge.textContent = label;
+      const message = status.querySelector('[data-voice-task-message]');
+      const text = shown.cancelling ? 'Đang gửi yêu cầu hủy.' : taskMessage(shown);
+      if (message.textContent !== text) message.textContent = text;
+      status.dataset.state = shown.status;
     } else {
+      delete status.dataset.state;
+    }
+    cancel.hidden = !current?.taskId || !activeVoiceStates.has(current?.status);
+    cancel.disabled = Boolean(current?.cancelling);
+    retry.hidden = Boolean(audioRequest) || !result?.taskId || !retryVoiceStates.has(result.status);
+    const audio = row.querySelector('[data-voice-audio]');
+    audio.hidden = Boolean(current) || result?.status !== 'completed' || !result.url;
+    if (!audio.hidden) {
+      if (audio.src !== result.url) audio.src = result.url;
+    } else if (audio.hasAttribute('src')) {
       audio.pause();
       audio.removeAttribute('src');
+    }
+  }
+
+  function showAudioProgress(all = false) {
+    const banner = elements['active-voice'];
+    const visible = visibleRows();
+    const current = audioRequest;
+    for (const [row, line] of visible) {
+      if (all || row.dataset.segmentRow === current?.id) showAudio(row, line);
+    }
+    banner.hidden = !current || visible.some(([row]) => row.dataset.segmentRow === current.id
+      && expanded.has(current.id));
+    if (!banner.hidden) {
+      const message = elements['active-voice-message'];
+      const text = current.cancelling ? 'Đang gửi yêu cầu hủy tác vụ giọng nói.' : taskMessage(current);
+      if (message.textContent !== text) message.textContent = text;
+      const cancel = banner.querySelector('[data-voice-cancel]');
+      cancel.hidden = !current.taskId || !activeVoiceStates.has(current.status);
+      cancel.disabled = current.cancelling;
     }
   }
 
@@ -292,6 +384,7 @@ export function initializeTimeline(root, memory = {}) {
     elements['project-voice'].textContent = projectVoice ? catalog.get(projectVoice)?.name || 'Giọng chưa sẵn sàng'
       : 'Tự động theo lời thoại gốc';
     showSelection();
+    if (audioRequest) showAudioProgress();
   }
 
   async function updatePage(nextPage) {
@@ -311,7 +404,7 @@ export function initializeTimeline(root, memory = {}) {
     if (choosing) return Promise.reject(new Error('Đang chuẩn bị giọng vừa chọn. Hãy thử lại sau.'));
     if (saveRequest) return saveRequest;
     if (!dirty) return Promise.resolve();
-    const controls = Array.from(root.querySelectorAll('button, input, textarea, select')).filter((control) => !control.disabled);
+    const controls = Array.from(root.querySelectorAll('button, input, textarea, select')).filter((control) => !control.disabled && !control.matches('[data-voice-cancel]'));
     controls.forEach((control) => { control.disabled = true; });
     saveButton.textContent = 'Đang lưu';
     message();
@@ -363,7 +456,8 @@ export function initializeTimeline(root, memory = {}) {
         const task = await request('/api/voices/install', {
           method: 'POST', body: { voice: choice }, signal: eventScope.signal,
         });
-        await awaitVoiceTask(task, eventScope.signal, 900000);
+        const result = await awaitVoiceTask(task, eventScope.signal, (state) => voiceStatus(taskMessage(state)));
+        if (result.status !== 'completed') throw new Error(taskMessage(result));
         const state = await request('/api/voices?catalog=true', { signal: eventScope.signal });
         catalog.clear();
         for (const voice of state.voices) catalog.set(voice.id, voice);
@@ -397,49 +491,97 @@ export function initializeTimeline(root, memory = {}) {
     }
   }
 
-  async function startAudio(id, kind) {
-    if (audioRequest || choosing) return;
-    audioResults.delete(id);
-    audioRequest = { id, kind, message: kind === 'regenerate' ? 'Đang chuẩn bị tạo lại âm thanh đoạn này.' : 'Đang gửi yêu cầu nghe thử.' };
-    for (const player of root.querySelectorAll('[data-voice-audio]')) player.pause();
-    for (const [row, line] of visibleRows()) showAudio(row, line);
-    message();
+  function rememberAudio(operation, snapshot) {
+    const line = segmentById.get(operation.id);
+    if (!line || fingerprint(line) !== operation.fingerprint) return;
+    const completed = snapshot.status === 'completed';
+    const url = completed ? audioUrl(operation.taskId, snapshot.url) : null;
+    const detail = completed
+      ? (!url ? 'Tác vụ đã hoàn tất nhưng chưa có tệp âm thanh.'
+        : operation.kind === 'regenerate' ? 'Đã tạo lại âm thanh đoạn này.' : 'Giọng nghe thử đã sẵn sàng.')
+      : taskMessage(snapshot);
+    audioResults.set(operation.id, {
+      status: snapshot.status, message: detail, url, kind: operation.kind,
+      taskId: operation.taskId, fingerprint: operation.fingerprint,
+    });
+  }
+
+  async function cancelAudio() {
+    const operation = audioRequest;
+    if (!operation?.taskId || operation.cancelling || !activeVoiceStates.has(operation.status)) return;
+    operation.cancelling = true;
+    showAudioProgress();
     try {
-      if (kind === 'regenerate') await save();
-      const line = segmentById.get(id);
-      const text = (line.translation || '').trim();
-      if (!text) throw new Error('Hãy nhập bản dịch cho đoạn này.');
-      if (kind === 'preview' && Array.from(text).length > 500) {
-        throw new Error('Bản nghe thử hỗ trợ tối đa 500 ký tự mỗi câu.');
-      }
-      validateSpeech(line);
-      const source = fingerprint(line);
-      const task = await request(`${jobEndpoint}/voices/${kind}`, {
-        method: 'POST',
-        body: kind === 'regenerate' ? { segment_id: line.id } : { segment_id: line.id, text, ...voiceSettings(line) },
-        signal: eventScope.signal,
-      });
-      audioRequest.message = 'Đã đưa vào hàng đợi xử lý.';
-      for (const [row, entry] of visibleRows()) showAudio(row, entry);
-      const result = await awaitVoiceTask(task, eventScope.signal, 180000);
-      if (!result.audio && !result.url) throw new Error('Máy chủ không trả về tệp âm thanh.');
-      if (fingerprint(segmentById.get(id)) === source) {
-        audioResults.set(id, {
-          url: result.audio || result.url,
-          fingerprint: source,
-          message: kind === 'regenerate' ? 'Đã tạo lại âm thanh đoạn này.' : 'Giọng nghe thử đã sẵn sàng.',
-        });
+      const result = taskSnapshot(await request(`${voiceTaskPath(operation.taskId)}/cancel`, {
+        method: 'POST', signal: eventScope.signal,
+      }));
+      if (audioRequest !== operation) return;
+      if (terminalVoiceStates.has(result.status)) {
+        operation.terminal = result;
+        operation.poll.abort();
       }
     } catch (error) {
-      if (error.name !== 'AbortError') message(error.message);
+      if (audioRequest === operation && error.name !== 'AbortError' && error.status !== 409) message(error.message);
+    } finally {
+      operation.cancelling = false;
+      if (audioRequest === operation) showAudioProgress();
+    }
+  }
+
+  async function startAudio(id, kind, previous = null) {
+    if (audioRequest || choosing) return;
+    const operation = {
+      id, kind, status: 'submitting', poll: new AbortController(),
+      message: kind === 'regenerate' ? 'Đang chuẩn bị tạo lại âm thanh đoạn này.' : 'Đang gửi yêu cầu nghe thử.',
+    };
+    audioResults.delete(id);
+    audioRequest = operation;
+    const signal = AbortSignal.any([eventScope.signal, operation.poll.signal]);
+    for (const player of root.querySelectorAll('[data-voice-audio]')) player.pause();
+    showAudioProgress(true);
+    message();
+    try {
+      let task;
+      if (previous) {
+        operation.fingerprint = previous.fingerprint;
+        task = await request(`${voiceTaskPath(previous.taskId)}/retry`, { method: 'POST', signal });
+      } else {
+        if (kind === 'regenerate') await save();
+        const line = segmentById.get(id);
+        const text = (line.translation || '').trim();
+        if (!text) throw new Error('Hãy nhập bản dịch cho đoạn này.');
+        if (kind === 'preview' && Array.from(text).length > 500) {
+          throw new Error('Bản nghe thử hỗ trợ tối đa 500 ký tự mỗi câu.');
+        }
+        validateSpeech(line);
+        operation.fingerprint = fingerprint(line);
+        task = await request(`${jobEndpoint}/voices/${kind}`, {
+          method: 'POST',
+          body: kind === 'regenerate' ? { segment_id: line.id } : { segment_id: line.id, text, ...voiceSettings(line) },
+          signal,
+        });
+      }
+      voiceTaskPath(task.id);
+      operation.taskId = task.id;
+      const result = await awaitVoiceTask(task, signal, (snapshot) => {
+        operation.status = snapshot.status;
+        operation.message = taskMessage(snapshot);
+        showAudioProgress();
+      });
+      rememberAudio(operation, result);
+    } catch (error) {
+      if (operation.terminal) rememberAudio(operation, operation.terminal);
+      else if (error.name !== 'AbortError') {
+        if (previous && !operation.taskId) audioResults.set(id, previous);
+        message(error.message);
+      }
     } finally {
       audioRequest = null;
-      for (const [row, line] of visibleRows()) {
-        showAudio(row, line);
-        if (kind === 'preview' && String(line.id) === id && audioResults.has(id)) {
-          const player = row.querySelector('[data-voice-audio]');
-          if (!player.hidden) player.play().catch(() => {});
-        }
+      showAudioProgress(true);
+      if (kind === 'preview' && audioResults.get(id)?.status === 'completed') {
+        const row = visibleRows().find(([item]) => item.dataset.segmentRow === id)?.[0];
+        const player = row?.querySelector('[data-voice-audio]');
+        if (player && !player.hidden) player.play().catch(() => {});
       }
       root.dispatchEvent(new CustomEvent('timeline:idle', { bubbles: true }));
     }
@@ -480,7 +622,12 @@ export function initializeTimeline(root, memory = {}) {
 
   root.addEventListener('click', (event) => {
     const button = event.target.closest('button');
-    if (!button || button.disabled || saveRequest) return;
+    if (!button || button.disabled) return;
+    if ('voiceCancel' in button.dataset) {
+      cancelAudio();
+      return;
+    }
+    if (saveRequest) return;
     if (button === saveButton) {
       save().catch(() => {});
     } else if ('projectVoice' in button.dataset) {
@@ -511,12 +658,18 @@ export function initializeTimeline(root, memory = {}) {
         }
       } else if ('segmentMore' in button.dataset) {
         setExpanded(row, id, row.querySelector('[data-segment-extra]').hidden);
+        if (audioRequest) showAudioProgress();
       } else if ('lineVoice' in button.dataset) {
         selectVoice('line', [id]);
       } else if ('voicePreview' in button.dataset) {
         startAudio(id, 'preview');
       } else if ('voiceRegenerate' in button.dataset) {
         startAudio(id, 'regenerate');
+      } else if ('voiceRetry' in button.dataset) {
+        const previous = audioResults.get(id);
+        if (previous?.fingerprint === fingerprint(line) && previous.taskId && retryVoiceStates.has(previous.status)) {
+          startAudio(id, previous.kind, previous);
+        }
       }
     }
   }, listening);

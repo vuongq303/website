@@ -39,8 +39,12 @@
       <div class="segment-voice-actions">
         <button class="button quiet compact" type="button" data-voice-preview>Nghe thử giọng</button>
         <button class="button secondary compact" type="button" data-voice-regenerate>Tạo lại giọng đoạn này</button>
+        <button class="button quiet compact" type="button" data-voice-cancel hidden>Hủy tác vụ</button>
+        <button class="button secondary compact" type="button" data-voice-retry hidden>Thử lại</button>
       </div>
-      <p class="feed-note segment-voice-result" data-line-voice-result role="status" hidden></p>
+      <div class="segment-voice-result" data-line-voice-result role="status" hidden>
+        <span class="check-badge" data-voice-task-state></span><span data-voice-task-message></span>
+      </div>
       <audio class="tts-preview" data-voice-audio controls preload="none" aria-label="Nghe thử giọng tiếng Việt" hidden></audio>
       <p class="segment-warning" data-segment-warning {% if not warning %}hidden{% endif %}>{{ warning }}</p>
     </div>
@@ -76,6 +80,10 @@
         </div>
       </div>
       <p class="feed-note" role="status" data-voice-status hidden></p>
+      <div class="timeline-active-voice" data-active-voice hidden>
+        <span class="feed-note" role="status" data-active-voice-message></span>
+        <button class="button quiet compact" type="button" data-voice-cancel>Hủy tác vụ giọng nói</button>
+      </div>
       <div class="timeline-filters">
         <label><input type="search" data-timeline-search placeholder="Tìm lời thoại hoặc nhân vật" aria-label="Tìm lời thoại hoặc nhân vật"></label>
         <label><input type="checkbox" data-warning-only> Chỉ hiện câu cần kiểm tra</label>
