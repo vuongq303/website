@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from importlib.metadata import PackageNotFoundError, version
 import json
 import logging
+import os
 from pathlib import Path
 import platform
 from statistics import median
@@ -18,6 +20,9 @@ import soundfile as sf
 
 from backend.ai import VietnameseTTS
 from backend.media import speech_timing_identity, transform_speech
+from backend.model_manager import inference_threads
+from backend.system import nvidia_metrics
+from backend.tts_models import vieneu_streaming_files
 
 CASES = {
     "short": "Chào bạn.",
@@ -34,6 +39,7 @@ CASES = {
 SYNC_CASE = "question_exclamation"
 SYNC_TEMPO = 1.1
 PROCESS = psutil.Process()
+WARM_TEXT = "Chiều nay trời đẹp, mình cùng đi dạo nhé."
 
 
 class PhonemeWarnings(logging.Handler):
@@ -130,17 +136,109 @@ def bench_switch(make_tts, ids: list[str], directory: Path, *, new_adapters=Fals
     }
 
 
+def sample_memory() -> dict:
+    process = PROCESS.memory_info()
+    status = {"rss_bytes": process.rss, "available_ram_bytes": psutil.virtual_memory().available}
+    if os.name == "nt":
+        status["page_faults"] = getattr(process, "num_page_faults", None)
+        status["peak_working_set_bytes"] = getattr(process, "peak_wset", None)
+        try:
+            paging = psutil.swap_memory()
+            status.update(pagefile_used_bytes=paging.used, pagefile_total_bytes=paging.total)
+        except (OSError, psutil.Error):
+            pass
+    return status
+
+
+def warm_sample(tts: VietnameseTTS, voice: str, text: str, wav: Path) -> dict:
+    before = tts.performance()
+    memory_before = sample_memory()
+    cpu_before = sum(PROCESS.cpu_times()[:2])
+    started = perf_counter()
+    tts.synthesize(text, voice, wav)
+    elapsed = perf_counter() - started
+    cpu_seconds = sum(PROCESS.cpu_times()[:2]) - cpu_before
+    memory_after = sample_memory()
+    after = tts.performance()
+    audio = audio_stats(wav)
+    return {
+        "elapsed_seconds": elapsed, "cpu_seconds": cpu_seconds, "rtf": elapsed / audio["seconds"],
+        "audio": audio, "device": after["device"],
+        "model_loads": after["model_loads"] - before["model_loads"],
+        "model_load_seconds": after["model_load_seconds"] - before["model_load_seconds"],
+        "model_cache_hits": after["model_cache_hits"] - before["model_cache_hits"],
+        "phases_seconds": after["last_phase_seconds"],
+        "memory_before": memory_before, "memory_after": memory_after,
+    }
+
+
+def bench_warm(args, voice: dict, tts: VietnameseTTS) -> dict:
+    packages = {}
+    for package in ("vieneu", "onnxruntime", "onnxruntime-gpu", "numpy"):
+        try:
+            packages[package] = version(package)
+        except PackageNotFoundError:
+            packages[package] = None
+    settings = {
+        "performance_mode": tts.performance()["mode"], "default_onnx_threads": inference_threads(),
+        "vieneu_cpu_threads": os.getenv("VIENEU_CPU_THREADS") or None,
+        "vieneu_streaming_files_present": bool(vieneu_streaming_files(tts.vieneu_dir)),
+    }
+    samples = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="vietdub-warm-tts-") as folder:
+            target = Path(folder)
+            print(f"Đang nạp giọng {voice['id']} và tạo mẫu đầu tiên…", flush=True)
+            cold = warm_sample(tts, voice["id"], args.text, target / "cold.wav")
+            for index in range(args.repeats):
+                sample = warm_sample(tts, voice["id"], args.text, target / f"warm-{index + 1}.wav")
+                if sample["model_loads"] != 0 or sample["model_cache_hits"] != 1:
+                    raise RuntimeError(f"Lượt {index + 1} không dùng đúng một lần mô hình đã nạp.")
+                samples.append(sample)
+                print(f"Lượt {index + 1}/{args.repeats} · WAV {sample['audio']['seconds']:.3f} s · "
+                      f"tạo {sample['elapsed_seconds']:.3f} s · RTF {sample['rtf']:.3f}", flush=True)
+    finally:
+        tts.close()
+    return {
+        "revision": args.revision, "voice": voice, "text": args.text, "settings": settings, "packages": packages,
+        "host": {"system": platform.system(), "release": platform.release(), "machine": platform.machine(),
+                 "processor": platform.processor(), "python": platform.python_version(),
+                 "logical_cpus": os.cpu_count(), "nvidia": nvidia_metrics()},
+        "cold": cold, "warm": samples, "warm_median_seconds": median(sample["elapsed_seconds"] for sample in samples),
+        "warm_median_rtf": median(sample["rtf"] for sample in samples),
+        "warm_within_2_5_to_3_5_seconds_audio": sum(2.5 <= sample["audio"]["seconds"] <= 3.5 for sample in samples),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--piper", type=Path, required=True)
+    parser.add_argument("--piper", type=Path, help="Piper model directory (required for the full voice suite).")
     parser.add_argument("--vieneu", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--legacy", action="store_true", help="Include installed eSpeak compatibility profiles.")
+    parser.add_argument("--warm-voice", help="One installed neural voice to benchmark after loading its model.")
+    parser.add_argument("--repeats", type=int, default=5, help="Number of warm samples for --warm-voice.")
+    parser.add_argument("--text", default=WARM_TEXT, help="Sentence for --warm-voice.")
     args = parser.parse_args()
 
     def make_tts():
         return VietnameseTTS(args.piper, vieneu_dir=args.vieneu)
+
+    if args.warm_voice:
+        if not 1 <= args.repeats <= 30 or not 1 <= len(args.text.strip()) <= 500:
+            parser.error("Cần 1–30 lượt đo và văn bản dài 1–500 ký tự.")
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        tts = make_tts()
+        voice = next((voice for voice in tts.voices() if voice["id"] == args.warm_voice and voice["quality"] == "neural"), None)
+        if voice is None:
+            parser.error(f"Giọng {args.warm_voice!r} chưa có đủ SDK và mô hình cục bộ.")
+        report = bench_warm(args, voice, tts)
+        args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"Trung vị khi đã nạp mô hình {report['warm_median_seconds']:.3f} s · báo cáo {args.output.name}")
+        return
+    if args.piper is None:
+        parser.error("Cần --piper khi đo toàn bộ thư viện giọng.")
 
     # Measure the SDK session construction on versions that use its loader.
     original_load = None

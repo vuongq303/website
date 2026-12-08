@@ -655,11 +655,13 @@ def match_voice_preview(db, item, key, cache_path):
 
 def enqueue_voice_preview(user, text, voice, rate, pitch, *, details):
     require_processing()
-    started = time.monotonic()
+    started = time.perf_counter()
     preview_id = uuid4().hex
     owner_id = user["id"]
     item = {"owner_id": owner_id, "text": text, "voice": voice, "rate": rate, "pitch": pitch}
-    direct_preview = details.get("action", "preview") == "preview"
+    action = details.get("action", "preview")
+    direct_preview = action == "preview"
+    LOGGER.info("TTS %s · API nhận yêu cầu %s cho giọng %s.", preview_id, action, voice)
     directory = None
     committed = False
     try:
@@ -676,6 +678,8 @@ def enqueue_voice_preview(user, text, voice, rate, pitch, *, details):
                 if not acquired:
                     raise HTTPException(503, "Một yêu cầu nghe thử giống hệt đang được gửi. Hãy thử lại.")
                 if key and (existing := match_voice_preview(db, item, key, cache_path)):
+                    LOGGER.info("TTS %s · API dùng tác vụ %s đang ở trạng thái %s.",
+                                preview_id, existing["id"], existing["status"])
                     return existing
                 directory = prepare_preview_request(preview_id, owner_id, details)
                 used_cache = False
@@ -687,11 +691,11 @@ def enqueue_voice_preview(user, text, voice, rate, pitch, *, details):
                                        preview_id, exc_info=True)
                 if used_cache:
                     (directory / "cache-hit").touch()
-                database_started = time.monotonic()
+                database_started = time.perf_counter()
                 STORE.enqueue_preview(preview_id, text, voice, rate, pitch, owner_id=owner_id, db=db, ready=used_cache)
                 db.commit()  # Make it visible before another API request acquires the same lock.
                 committed = True
-                database_seconds = time.monotonic() - database_started
+                database_seconds = time.perf_counter() - database_started
     except HTTPException:
         raise
     except Exception as exc:
@@ -701,10 +705,10 @@ def enqueue_voice_preview(user, text, voice, rate, pitch, *, details):
         raise HTTPException(503, "Hàng đợi nghe thử chưa sẵn sàng.") from exc
     if used_cache:
         LOGGER.info("Nghe thử %s · dùng WAV từ cache qua API · MySQL %.1f ms · tổng %.1f ms.",
-                    preview_id, database_seconds * 1000, (time.monotonic() - started) * 1000)
+                    preview_id, database_seconds * 1000, (time.perf_counter() - started) * 1000)
         return public_preview({**item, "id": preview_id, "state": "ready"}, directory)
-    LOGGER.debug("Đã xếp hàng giọng đọc %s · MySQL %.1f ms · tổng %.1f ms.",
-                 preview_id, database_seconds * 1000, (time.monotonic() - started) * 1000)
+    LOGGER.info("Đã xếp hàng giọng đọc %s · MySQL %.1f ms · tổng %.1f ms.",
+                preview_id, database_seconds * 1000, (time.perf_counter() - started) * 1000)
     return {"id": preview_id, "status": "queued"}
 
 
@@ -800,6 +804,7 @@ def preview_audio(preview_id: str, user: CurrentUser):
     preview, directory = owned_preview(preview_id, user, snapshot=True)
     if "url" not in public_preview(preview, directory):
         raise HTTPException(404, "Bản nghe thử chưa sẵn sàng.")
+    LOGGER.debug("TTS %s · API trả WAV đã kiểm tra.", preview_id)
     return FileResponse(directory / "preview.wav", media_type="audio/wav")
 
 

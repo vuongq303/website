@@ -8,6 +8,7 @@ _IMPORT_STARTED = _monotonic()
 
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
+import faulthandler
 import hashlib
 import json
 import logging
@@ -391,6 +392,37 @@ def _record_tts_profile(tts, before: dict, profile: dict) -> None:
         profile["adapter_phases"] = phases
 
 
+@contextmanager
+def _preview_phase(preview_id: str, profile: dict, key: str, operation: str):
+    started = time.perf_counter()
+    LOGGER.info("TTS %s · bắt đầu %s.", preview_id, operation)
+    try:
+        yield
+    finally:
+        elapsed = time.perf_counter() - started
+        profile[key] = elapsed
+        LOGGER.info("TTS %s · thời gian %s %.3f giây.", preview_id, operation, elapsed)
+
+
+@contextmanager
+def _preview_stack_watchdog(preview_id: str):
+    seconds = _integer_env("VIDEO_TTS_TRACE_AFTER_SECONDS", 30, 0, 3600)
+    armed = False
+    if seconds and sys.stderr is not None:
+        LOGGER.debug("TTS %s · ghi stack trace nếu chạy quá %s giây.", preview_id, seconds)
+        try:
+            faulthandler.dump_traceback_later(seconds, file=sys.stderr)
+        except (OSError, RuntimeError, ValueError):
+            LOGGER.warning("Không bật được chẩn đoán ngăn xếp TTS %s.", preview_id, exc_info=True)
+        else:
+            armed = True
+    try:
+        yield
+    finally:
+        if armed:
+            faulthandler.cancel_dump_traceback_later()
+
+
 def _execute_preview(item: dict, claim_id: str, stop, *, resident_tts=None, profile=None) -> None:
     from .ai import VietnameseTTS
     from .pipeline import log_tts_metrics
@@ -399,7 +431,7 @@ def _execute_preview(item: dict, claim_id: str, stop, *, resident_tts=None, prof
     preview_id = item["id"]
     if not ID_PATTERN.fullmatch(preview_id):
         return
-    started = time.monotonic()
+    started = time.perf_counter()
     profile = {} if profile is None else profile
     directory = WORK / "previews" / preview_id
     output, failure = directory / "preview.wav", directory / "error.json"
@@ -429,33 +461,26 @@ def _execute_preview(item: dict, claim_id: str, stop, *, resident_tts=None, prof
             temporary.mkdir(exist_ok=True)
             pending_audio = temporary / "preview.wav"
             if action == "regenerate":
-                phase = time.monotonic()
                 before = resident_tts.performance() if resident_tts is not None else None
                 try:
-                    _regenerate_preview(item, details, pending_audio, check, progress, tts=resident_tts)
+                    with _preview_phase(preview_id, profile, "synthesis_total", "tạo lại câu thoại"):
+                        _regenerate_preview(item, details, pending_audio, check, progress, tts=resident_tts)
                 finally:
-                    profile["synthesis_total"] = time.monotonic() - phase
                     if before is not None:
                         _record_tts_profile(resident_tts, before, profile)
             else:
                 tts = resident_tts if resident_tts is not None else VietnameseTTS()
                 before = tts.performance()
                 try:
-                    phase = time.monotonic()
-                    try:
+                    with _preview_phase(preview_id, profile, "model_check", "kiểm tra mô hình và giọng cục bộ"):
                         tts.ensure_voice(item["voice"], progress=progress, check=check)
-                    finally:
-                        profile["model_check"] = time.monotonic() - phase
                     check()
                     if action == "install":
                         (directory / "installed").touch()
                     else:
                         progress("Đang tạo bản nghe thử giọng đọc.")
-                        phase = time.monotonic()
-                        try:
+                        with _preview_phase(preview_id, profile, "synthesis_total", "tổng hợp WAV nghe thử"):
                             cache_hit = synthesize_preview(tts, item, details, pending_audio, check)
-                        finally:
-                            profile["synthesis_total"] = time.monotonic() - phase
                         profile["disk_cache"] = cache_hit
                         if cache_hit:
                             (directory / "cache-hit").touch()
@@ -466,34 +491,31 @@ def _execute_preview(item: dict, claim_id: str, stop, *, resident_tts=None, prof
                         log_tts_metrics(tts)
                         tts.close()
             if action != "install":
-                phase = time.monotonic()
-                if not playable_audio(pending_audio):
-                    raise RuntimeError("Tệp nghe thử rỗng hoặc hỏng. Hãy thử lại hoặc chọn giọng khác.")
-                check(verify_claim=True)
-                pending_audio.replace(output)
-                profile["publish_wav"] = time.monotonic() - phase
+                with _preview_phase(preview_id, profile, "publish_wav", "kiểm tra và công bố WAV"):
+                    if not playable_audio(pending_audio):
+                        raise RuntimeError("Tệp nghe thử rỗng hoặc hỏng. Hãy thử lại hoặc chọn giọng khác.")
+                    check(verify_claim=True)
+                    pending_audio.replace(output)
         check(verify_claim=True)
         failure.unlink(missing_ok=True)
     except StageInterrupted:
-        LOGGER.info("Tác vụ giọng đọc %s đã dừng sau %.1f giây.", preview_id, time.monotonic() - started)
+        LOGGER.info("Tác vụ giọng đọc %s đã dừng sau %.1f giây.", preview_id, time.perf_counter() - started)
         return
     except Exception as error:
         if stop.is_set():
             return
         detail = _error_text(error)
         LOGGER.exception("Tác vụ giọng đọc %s thất bại sau %.1f giây. %s",
-                         preview_id, time.monotonic() - started, detail)
+                         preview_id, time.perf_counter() - started, detail)
         if directory.is_dir():
             write_json(failure, {"error": detail})
-        phase = time.monotonic()
-        STORE.finish_preview(preview_id, claim_id, "failed", error=detail)
-        profile["database_finish"] = time.monotonic() - phase
+        with _preview_phase(preview_id, profile, "database_finish", "ghi lỗi vào MySQL"):
+            STORE.finish_preview(preview_id, claim_id, "failed", error=detail)
         return
-    phase = time.monotonic()
-    committed = STORE.finish_preview(preview_id, claim_id, "ready")
-    profile["database_finish"] = time.monotonic() - phase
+    with _preview_phase(preview_id, profile, "database_finish", "cập nhật kết quả MySQL"):
+        committed = STORE.finish_preview(preview_id, claim_id, "ready")
     if committed:
-        LOGGER.info("Tác vụ giọng đọc %s đã sẵn sàng sau %.1f giây.", preview_id, time.monotonic() - started)
+        LOGGER.info("Tác vụ giọng đọc %s đã sẵn sàng sau %.1f giây.", preview_id, time.perf_counter() - started)
 
 
 def _preview_task_folder(preview_id: str, claim_id: str) -> Path:
@@ -527,6 +549,8 @@ def _regenerate_preview(item, details, output, check, progress, *, tts=None):
             raise RuntimeError("Đường dẫn video nguồn không hợp lệ.")
         work = WORK / job_id
         timeline = STORE.load_timeline(job_id, owner_id=item["owner_id"], db=connection)
+        # Keep the named project lock, but end the transaction opened by the reads.
+        connection.commit()
         if timeline is None:
             timeline = json.loads((work / "timeline.json").read_text(encoding="utf-8"))
         files = JobFiles(ORIGINALS / job_id / job["source_name"], work, OUTPUT / job_id,
@@ -565,15 +589,17 @@ def _verify_parent(request: dict) -> psutil.Process:
 
 
 def _resident_preview(request: dict, stop: Event, tts) -> dict:
-    started = time.monotonic()
     preview_id, claim_id = request["id"], request["claim_id"]
     if not all(isinstance(value, str) and ID_PATTERN.fullmatch(value) for value in (preview_id, claim_id)):
         raise ValueError("Định danh nghe thử không hợp lệ.")
-    item = STORE.get_preview(preview_id)
-    profile = {"store_fetch": time.monotonic() - started}
-    if item and item["state"] == "running" and item["claim_id"] == claim_id:
-        _execute_preview(item, claim_id, stop, resident_tts=tts, profile=profile)
-    profile["child_wall_seconds"] = time.monotonic() - started
+    started = time.perf_counter()
+    profile = {}
+    with _preview_stack_watchdog(preview_id):
+        with _preview_phase(preview_id, profile, "store_fetch", "đọc tác vụ từ MySQL"):
+            item = STORE.get_preview(preview_id)
+        if item and item["state"] == "running" and item["claim_id"] == claim_id:
+            _execute_preview(item, claim_id, stop, resident_tts=tts, profile=profile)
+    profile["child_wall_seconds"] = time.perf_counter() - started
     try:
         profile["rss_bytes"] = psutil.Process().memory_info().rss
     except (OSError, psutil.Error):
@@ -584,6 +610,7 @@ def _resident_preview(request: dict, stop: Event, tts) -> dict:
 def _tts_main() -> None:
     from .tts_worker import serve
 
+    os.environ.setdefault("VIDEO_TTS_DIAGNOSTICS", "1")
     try:
         serve(verify_parent=_verify_parent, execute=_resident_preview, kill_descendants=_kill_descendants,
               import_seconds=time.monotonic() - _IMPORT_STARTED)
@@ -610,9 +637,11 @@ def _task_main() -> None:
         item_id = request["id"]
         claim_id = request["claim_id"]
         if request["kind"] == "preview":
-            item = STORE.get_preview(item_id)
-            if item and item["state"] == "running" and item["claim_id"] == claim_id:
-                _execute_preview(item, claim_id, stop)
+            os.environ.setdefault("VIDEO_TTS_DIAGNOSTICS", "1")
+            with _preview_stack_watchdog(item_id):
+                item = STORE.get_preview(item_id)
+                if item and item["state"] == "running" and item["claim_id"] == claim_id:
+                    _execute_preview(item, claim_id, stop)
         else:
             stage, generation = request["stage"], request["generation"]
             if STORE.heartbeat_stage(item_id, stage, generation, claim_id, lease_seconds=LEASE_SECONDS):
@@ -1034,6 +1063,8 @@ class Worker:
         try:
             cold = preview.submit(item["id"], claim_id)
             process = preview.process
+            LOGGER.info("TTS %s · đã gửi đến tiến trình %s (%s).", item["id"], process.pid,
+                        "mới" if cold else "đang thường trú")
             reason = self._monitor_child(
                 process, lambda: preview.cancel(claim_id), observed, connection, "preview", item, claim_id,
                 completion=preview,
@@ -1103,6 +1134,7 @@ class Worker:
         from .voice_preview import preview_details
 
         if kind == "preview":
+            LOGGER.info("Worker nhận tác vụ giọng đọc %s · lần %s.", item["id"], item["attempt"])
             if self._restore_preview_cache(item, claim_id):
                 return
             try:

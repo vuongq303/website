@@ -8,6 +8,8 @@ from functools import lru_cache
 from importlib.metadata import version
 import importlib.util
 import json
+import logging
+import os
 from pathlib import Path
 import re
 import sys
@@ -26,6 +28,8 @@ VIENEU_CODEC_FILES = (
 )
 VIENEU_CODEC_STREAM_FILES = ("moss_audio_tokenizer_decode_step.onnx", "codec_browser_onnx_meta.json")
 VIENEU_SAMPLE_RATE = 48_000
+LOGGER = logging.getLogger(__name__)
+_FRAME_LOG_SECONDS = 10.0
 
 
 class VieNeuError(RuntimeError):
@@ -36,13 +40,31 @@ class _VieNeuInterruption(Exception):
     """Distinguish the caller's cancellation from an SDK failure."""
 
 
+def _diagnostic_level() -> int:
+    enabled = os.getenv("VIDEO_TTS_DIAGNOSTICS", "").strip().lower() in {"1", "true", "yes", "on"}
+    return logging.INFO if enabled else logging.DEBUG
+
+
 @contextmanager
-def measure_tts_phase(phases: dict[str, float], name: str):
+def measure_tts_phase(phases: dict[str, float], name: str, *, label: str | None = None):
+    level = _diagnostic_level() if label else logging.DEBUG
+    if label:
+        LOGGER.log(level, "VieNeu · bắt đầu %s.", label)
     started = perf_counter()
+    failure = None
     try:
         yield
+    except BaseException as error:
+        failure = type(error).__name__
+        raise
     finally:
-        phases[name] = phases.get(name, 0.0) + perf_counter() - started
+        elapsed = perf_counter() - started
+        phases[name] = phases.get(name, 0.0) + elapsed
+        if label:
+            if failure:
+                LOGGER.log(level, "VieNeu · dừng %s sau %.3f giây (%s).", label, elapsed, failure)
+            else:
+                LOGGER.log(level, "VieNeu · hoàn tất %s sau %.3f giây.", label, elapsed)
 
 
 _VOICE_DATA = Path("assets") / "voices_v3_turbo.json"
@@ -265,7 +287,7 @@ class VieNeuPresets:
 
     def __init__(self, directory: Path, *, threads: int = 0, phases: dict[str, float] | None = None):
         phases = {} if phases is None else phases
-        with measure_tts_phase(phases, "sdk_import"):
+        with measure_tts_phase(phases, "sdk_import", label="kiểm tra và import SDK ONNX"):
             if version("vieneu") != VIENEU_VERSION:
                 raise VieNeuError(f"VieNeu-TTS cần SDK {VIENEU_VERSION}. Hãy chạy download_models.bat -TtsOnly.")
             import numpy as np
@@ -277,7 +299,12 @@ class VieNeuPresets:
 
         class OfflinePresetEngine(OnnxV3LiteEngine):
             _request_check = None
+            _request_phases = None
             _next_check = 0.0
+            _next_frame_log = None
+            _generated_frames = 0
+            _last_eos = None
+            _decode_attempt = 0
 
             # Preset voices need no enrollment graphs or repository lookups.
             def _load_denoiser(self):
@@ -297,17 +324,35 @@ class VieNeuPresets:
 
             def _acoustic_frame(self, *args, **kwargs):
                 self._check_request()
-                return super()._acoustic_frame(*args, **kwargs)
+                result = super()._acoustic_frame(*args, **kwargs)
+                self._last_eos = bool(result[1])
+                if self._next_frame_log is not None:
+                    self._generated_frames += 1
+                    now = perf_counter()
+                    if now >= self._next_frame_log:
+                        self._next_frame_log = now + _FRAME_LOG_SECONDS
+                        LOGGER.log(_diagnostic_level(), "VieNeu · đã sinh %s frame trong đoạn đang xử lý.",
+                                   self._generated_frames)
+                return result
 
             def _stream_decode(self, *args, **kwargs):
                 self._check_request()
                 return super()._stream_decode(*args, **kwargs)
 
-            def _decode_codes(self, *args, **kwargs):
+            def _decode_codes(self, codes):
                 self._check_request()
-                return super()._decode_codes(*args, **kwargs)
+                if self._request_phases is None:
+                    return super()._decode_codes(codes)
+                # The SDK also calls this method for each babble-guard retry.
+                self._decode_attempt += 1
+                streaming = self.sess_codec_step is not None and self._codec_stream_spec is not None and len(codes) > 0
+                mode = "theo khối" if streaming else "toàn đoạn"
+                eos = {True: "có", False: "chưa nhận"}.get(self._last_eos, "chưa xác định")
+                label = f"giải mã MOSS {mode}, lần {self._decode_attempt}, {len(codes)} frame, EOS {eos}"
+                with measure_tts_phase(self._request_phases, "codec_decode", label=label):
+                    return super()._decode_codes(codes)
 
-        with measure_tts_phase(phases, "onnx_setup"):
+        with measure_tts_phase(phases, "onnx_setup", label="nạp trọng số và khởi tạo các phiên ONNX CPU"):
             ort.disable_telemetry_events()
             self.engine = OfflinePresetEngine(
                 checkpoint_path=str(directory),
@@ -332,32 +377,51 @@ class VieNeuPresets:
 
     def generate(self, text, voice, check=None, *, phases: dict[str, float] | None = None):
         phases = {} if phases is None else phases
-        with measure_tts_phase(phases, "voice_reference"):
+        with measure_tts_phase(phases, "voice_reference", label="chuẩn bị hồ sơ giọng có sẵn"):
             if voice not in self._references:
                 preset = self.presets[voice]
                 embedding = self._numpy.asarray(preset["speaker_emb"], dtype=self._numpy.float32)
+                if self.engine.use_speaker_embedding and (
+                    embedding.size != self.engine.speaker_embedding_dim or not self._numpy.isfinite(embedding).all()
+                    or not embedding.any()
+                ):
+                    raise VieNeuError("Dữ liệu nhận dạng giọng có sẵn của VieNeu không hợp lệ.")
                 codes = preset.get("codes")
                 if codes is not None:
-                    codes = self._strip_pad_frame(self._numpy.asarray(codes, dtype=self._numpy.int64))
+                    codes = self._numpy.asarray(codes, dtype=self._numpy.int64)
+                    if codes.ndim != 2 or codes.shape[1] != self.engine.n_vq:
+                        raise VieNeuError("Mã âm thanh tham chiếu của giọng VieNeu không hợp lệ.")
+                    codes = self._strip_pad_frame(codes)
                     codes.setflags(write=False)
                 embedding.setflags(write=False)
                 self._references[voice] = embedding, codes
             embedding, codes = self._references[voice]
-        with measure_tts_phase(phases, "text_prepare"):
+        with measure_tts_phase(phases, "text_prepare", label="chuẩn hóa văn bản"):
             chunks, gaps = self._normalize(text, max_chars=240)
+            if not chunks:
+                raise VieNeuError("VieNeu không nhận được đoạn thoại hợp lệ sau khi chuẩn hóa.")
         audio = []
         self.engine._request_check = check
+        self.engine._request_phases = phases
         self.engine._next_check = 0.0
         try:
             # ORT has its own thread budget. Keep NumPy's small output-head
             # matrix-vector products from competing with that pool.
             with self._blas.limit(limits=self._blas_threads, user_api="blas"):
-                for chunk in chunks:
+                for index, chunk in enumerate(chunks, 1):
                     if check:
                         check()
-                    with measure_tts_phase(phases, "text_prepare"):
+                    segment = f"đoạn {index}/{len(chunks)}"
+                    with measure_tts_phase(phases, "text_prepare", label=f"phiên âm {segment}"):
                         phonemes = self._phonemize(chunk)
-                    with measure_tts_phase(phases, "inference"):
+                        if not phonemes.strip():
+                            raise VieNeuError("VieNeu không nhận được âm vị sau khi phiên âm văn bản.")
+                    self.engine._decode_attempt = 0
+                    self.engine._last_eos = None
+                    self.engine._generated_frames = 0
+                    self.engine._next_frame_log = (perf_counter() + _FRAME_LOG_SECONDS
+                                                   if LOGGER.isEnabledFor(_diagnostic_level()) else None)
+                    with measure_tts_phase(phases, "inference", label=f"suy luận {segment}"):
                         try:
                             audio.append(self.engine.infer(phonemes=phonemes, speaker_emb=embedding, ref_codes=codes))
                         except _VieNeuInterruption:
@@ -368,7 +432,11 @@ class VieNeuPresets:
             raise error.__cause__ from None
         finally:
             self.engine._request_check = None
+            self.engine._request_phases = None
+            self.engine._next_frame_log = None
+            if "inference" in phases:
+                phases["inference_without_codec"] = max(0.0, phases["inference"] - phases.get("codec_decode", 0.0))
         if not audio:
             return self._numpy.empty(0, dtype=self._numpy.float32)
-        with measure_tts_phase(phases, "audio_join"):
+        with measure_tts_phase(phases, "audio_join", label="ghép các đoạn âm thanh"):
             return self._join(audio, VIENEU_SAMPLE_RATE, silence_ps=self._silences(gaps))

@@ -1,5 +1,25 @@
 # Hiệu suất tạo giọng và nghe thử
 
+## Kiểm tra riêng VieNeu trên Windows
+
+Từ thư mục dự án, chạy bằng Python của `.venv`. Lệnh đầu kiểm tra VieNeu Turbo ONNX FP32 với giọng Hải Đăng, ghi `test_output.wav` và đo riêng lần đầu cùng các lượt dùng lại mô hình. Tệp đầu ra chỉ được công bố sau khi đọc lại WAV hợp lệ có tín hiệu.
+
+```powershell
+.\.venv\Scripts\python.exe test_tts.py --threads 4 --repeats 5
+```
+
+Để so sánh số luồng, chạy lại trong các tiến trình riêng với `--threads 1`, `--threads 2` hoặc `--threads physical`. Đọc thời lượng WAV thực tế cùng RTF trước khi so sánh. Chế độ `--check-only` chỉ kiểm tra SDK, các tệp mô hình và khả năng CPU. `--profile test_tts.prof` lưu số liệu cProfile khi tiến trình trả quyền điều khiển cho Python. Nếu một lời gọi bị treo, `--timeout` ghi stack trace rồi kết thúc bài kiểm tra độc lập.
+
+Nano dùng trọng số trên đĩa và chạy trong tiến trình riêng. Lệnh sau thử 8 và 16 bước với giọng Ái Hân, tạo `test_nano.wav` và `test_nano_16.wav`.
+
+```powershell
+.\.venv\Scripts\python.exe test_tts.py --engine nano --model-dir models\vieneu-v3-nano --threads 4
+```
+
+Trong website, đối chiếu cùng mã tác vụ giữa log API, worker và `Hồ sơ TTS`. `model_loads: 0` và `model_cache_hits: 1` xác nhận lượt suy luận dùng mô hình đã nạp. `codec_decode` là thời gian MOSS giải mã, được tính cả trong `inference`. Một tác vụ lâu hơn `VIDEO_TTS_TRACE_AFTER_SECONDS` sẽ ghi một stack trace vào log worker. Mặc định là 30 giây. Timeout xử lý dùng cấu hình riêng và giữ nguyên.
+
+## Đối chứng Piper
+
 Đo ngày 8/12/2026 trên Linux x86-64, Python 3.12.14, MySQL native 8.0.46, Piper 1.9.0 và ONNX Runtime 1.32.0. Bản trước là commit `e4c8f0b`. Cả hai lượt chạy nối tiếp với giới hạn bốn CPU logic, chế độ `balanced`, một slot worker, cùng trọng số, văn bản và thiết lập. Mỗi yêu cầu tải WAV qua API và kiểm tra mẫu PCM có tín hiệu.
 
 ## Trước và sau

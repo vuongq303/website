@@ -736,7 +736,7 @@ class VietnameseTTS:
             return model, "cpu"
 
         try:
-            with measure_tts_phase(phases, "model_check"):
+            with measure_tts_phase(phases, "model_check", label="kiểm tra tệp mô hình cục bộ"):
                 if not vieneu_available(self.vieneu_dir):
                     raise AIError("Thiếu VieNeu v3 Turbo cục bộ. Hãy tải mô hình và bộ giải mã từ download_models.bat.")
                 required = vieneu_files(self.vieneu_dir)
@@ -760,7 +760,7 @@ class VietnameseTTS:
             if peak <= 0:
                 raise ValueError("VieNeu tạo âm thanh im lặng.")
             audio = audio * min(1.0, 0.90 / peak)
-            with measure_tts_phase(phases, "wav_write"):
+            with measure_tts_phase(phases, "wav_write", label="ghi WAV PCM16"):
                 with wave.open(str(output), "wb") as wav_file:
                     wav_file.setparams((1, 2, VIENEU_SAMPLE_RATE, 0, "NONE", "not compressed"))
                     wav_file.writeframes((audio * 32767.0).astype("<i2").tobytes())
