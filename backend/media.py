@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from contextlib import suppress
 from functools import lru_cache
 import hashlib
+from io import BytesIO
 import json
 import logging
 import math
@@ -37,6 +38,7 @@ STEMS = ("dialogue", "music", "effects")
 SPEECH_TIMING_REVISION = "speech-stretch-fade-v1"
 _SPEECH_FADE_SAMPLES = round(0.008 * RATE)
 _SPEECH_TAIL_FLOOR = 0.0001  # −80 dBFS
+_IN_MEMORY_SPEECH_SECONDS = 15
 BANDIT_CONFIG = "configs/models/bandit-mus64.yaml"
 _BANDIT_RUNTIME_REVISION = "mus64-48000-stereo-batch-8s-1s-overlap-v2"
 _BANDIT_STEMS = {"dialogue": "speech", "music": "music", "effects": "sfx"}
@@ -252,7 +254,18 @@ def probe(path: Path) -> dict:
 
 
 def duration(path: Path) -> float:
-    data = _probe(Path(path))
+    path = Path(path)
+    if path.suffix.lower() == ".wav":
+        try:
+            import soundfile as sf
+
+            info = sf.info(path)
+            if info.format in {"WAV", "WAVEX", "RF64"} and info.frames and info.samplerate:
+                # Preserve the precision of existing FFprobe-derived checkpoints.
+                return round(info.frames / info.samplerate, 6)
+        except (ImportError, OSError, RuntimeError):
+            pass
+    data = _probe(path)
     stream = next(iter(data.get("streams", [])), {})
     return _stream_length(stream, data.get("format", {}))
 
@@ -713,7 +726,37 @@ def _speech_filters(tempo: float, pitch: float, use_rubberband: bool) -> list[st
     return filters
 
 
-def _finish_speech_clip(raw: Path, output: Path, nominal_frames: int, check: Check | None) -> int:
+def _resample_speech_in_memory(source: Path) -> BytesIO | None:
+    """Use FFmpeg's resampler via PyAV for short PCM16 speech without a subprocess or scratch file."""
+    try:
+        import av
+    except (ImportError, OSError):
+        return None
+    import soundfile as sf
+
+    output = BytesIO()
+    try:
+        resampler = av.AudioResampler(format="flt", layout="stereo", rate=RATE)
+        with av.open(str(source), format="wav") as container, sf.SoundFile(
+            output, "w", RATE, CHANNELS, subtype="FLOAT", format="WAV",
+        ) as writer:
+            for frame in container.decode(audio=0):
+                estimated = writer.tell() + math.ceil(frame.samples * RATE / frame.sample_rate)
+                if estimated > RATE * (_IN_MEMORY_SPEECH_SECONDS + 1):
+                    return None
+                for converted in resampler.resample(frame):
+                    writer.write(converted.to_ndarray().reshape(-1, CHANNELS))
+            for converted in resampler.resample(None):
+                writer.write(converted.to_ndarray().reshape(-1, CHANNELS))
+            if not writer.tell():
+                return None
+    except (av.FFmpegError, OSError, RuntimeError, ValueError):
+        return None
+    output.seek(0)
+    return output
+
+
+def _finish_speech_clip(raw: Path | BytesIO, output: Path, nominal_frames: int, check: Check | None) -> int:
     import numpy as np
     import soundfile as sf
 
@@ -772,22 +815,27 @@ def transform_speech(source, destination, *, tempo=1.0, pitch=0.0, check=None) -
     nominal = max(1, round(info.frames * RATE / (info.samplerate * tempo)))
     if check:
         check()
-    use_rubberband = (
-        (abs(tempo - 1) > 1e-5 or abs(pitch) > 1e-5)
-        and _has_rubberband(executable("FFMPEG_PATH", "ffmpeg"))
-    )
+    adjusted = abs(tempo - 1) > 1e-5 or abs(pitch) > 1e-5
+    use_rubberband = adjusted and _has_rubberband(executable("FFMPEG_PATH", "ffmpeg"))
     with tempfile.TemporaryDirectory(prefix="retime-", dir=destination.parent) as directory:
-        raw = Path(directory) / "stretched.wav"
         completed = Path(directory) / "speech.wav"
-        output_args = ["-ar", str(RATE), "-ac", str(CHANNELS), "-c:a", "pcm_f32le", "-rf64", "auto", str(raw)]
-        input_args = [*_ffmpeg_input(source), "-map", "0:a:0", "-af"]
-        try:
-            _ffmpeg([*input_args, ",".join(_speech_filters(tempo, pitch, use_rubberband)), *output_args], check)
-        except MediaError as error:
-            if not use_rubberband or "rubberband" not in str(error).lower():
-                raise
-            _LOGGER.warning("Rubber Band gặp lỗi khi đổi tốc độ. Dùng bộ lọc atempo.")
-            _ffmpeg([*input_args, ",".join(_speech_filters(tempo, pitch, False)), *output_args], check)
+        raw = None
+        if (
+            not adjusted and info.format == "WAV" and info.subtype == "PCM_16" and info.channels == 1
+            and info.frames <= info.samplerate * _IN_MEMORY_SPEECH_SECONDS
+        ):
+            raw = _resample_speech_in_memory(source)
+        if raw is None:
+            raw = Path(directory) / "stretched.wav"
+            output_args = ["-ar", str(RATE), "-ac", str(CHANNELS), "-c:a", "pcm_f32le", "-rf64", "auto", str(raw)]
+            input_args = [*_ffmpeg_input(source), "-map", "0:a:0", "-af"]
+            try:
+                _ffmpeg([*input_args, ",".join(_speech_filters(tempo, pitch, use_rubberband)), *output_args], check)
+            except MediaError as error:
+                if not use_rubberband or "rubberband" not in str(error).lower():
+                    raise
+                _LOGGER.warning("Rubber Band gặp lỗi khi đổi tốc độ. Dùng bộ lọc atempo.")
+                _ffmpeg([*input_args, ",".join(_speech_filters(tempo, pitch, False)), *output_args], check)
         frames = _finish_speech_clip(raw, completed, nominal, check)
         if check:
             check()

@@ -26,8 +26,8 @@ from .system import (
     ollama_opener, ollama_url, prepare_child_python, prepare_cuda_dlls, resolve_local_path, stop_subprocess,
 )
 from .tts_models import (
-    VIENEU_EMOTIONS, VIENEU_SAMPLE_RATE, VIENEU_VERSION, VieNeuError, VieNeuPresets, spoken_text, vieneu_available,
-    vieneu_files, vieneu_voices,
+    VIENEU_EMOTIONS, VIENEU_SAMPLE_RATE, VIENEU_VERSION, VieNeuError, VieNeuPresets, measure_tts_phase,
+    spoken_text, vieneu_available, vieneu_files, vieneu_streaming_files, vieneu_voices,
 )
 
 
@@ -331,6 +331,7 @@ class VietnameseTTS:
         self._models = TTS_MODELS
         self._loaded_keys = set()
         self._cache_keys = {}
+        self._last_phase_seconds: dict[str, float] = {}
 
     @staticmethod
     def _voice_directory(path):
@@ -454,27 +455,30 @@ class VietnameseTTS:
 
     def cache_key(self, voice: str, *, revision: str = "tts-4") -> str:
         key = (voice, revision)
-        if key not in self._cache_keys:
+        if voice.startswith("vieneu-"):
+            files, engine = vieneu_files(self.vieneu_dir), f"vieneu-v3turbo-{VIENEU_VERSION}"
+            if revision != "tts-3":
+                files += vieneu_streaming_files(self.vieneu_dir)
+        elif voice.startswith("espeak-"):
+            binary = self._espeak_binary()
+            files, engine = (Path(binary),) if binary else (), "espeak-ng"
+        else:
+            selected = self._piper_selection(voice)
+            files, engine = self._piper_files(selected[0]) if selected else (), "piper-1.9"
+        stamps = []
+        for path in files:
+            try:
+                info = path.stat()
+                stamps.append((str(path), info.st_size, info.st_mtime_ns))
+            except OSError:
+                stamps.append((str(path), None, None))
+        cached = self._cache_keys.get(key)
+        if cached is None or cached[0] != stamps:
             from .media import speech_timing_identity
 
-            if voice.startswith("vieneu-"):
-                files, engine = vieneu_files(self.vieneu_dir), f"vieneu-v3turbo-{VIENEU_VERSION}"
-            elif voice.startswith("espeak-"):
-                binary = self._espeak_binary()
-                files, engine = (Path(binary),) if binary else (), "espeak-ng"
-            else:
-                selected = self._piper_selection(voice)
-                files, engine = self._piper_files(selected[0]) if selected else (), "piper-1.9"
-            stamps = []
-            for path in files:
-                try:
-                    info = path.stat()
-                    stamps.append((str(path), info.st_size, info.st_mtime_ns))
-                except OSError:
-                    stamps.append((str(path), None, None))
             payload = json.dumps([revision, engine, voice, stamps, speech_timing_identity()], ensure_ascii=False)
-            self._cache_keys[key] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-        return self._cache_keys[key]
+            cached = self._cache_keys[key] = stamps, hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return cached[1]
 
     def ensure_voice(self, voice: str, *, progress: Callable[[str], None] | None = None, check: Check | None = None) -> dict:
         catalog = {item["id"]: item for item in self.voices(include_downloadable=True)}
@@ -548,8 +552,11 @@ class VietnameseTTS:
         emotion: str | None = None,
         check: Check | None = None,
     ) -> None:
+        started = time.perf_counter()
+        phases = self._last_phase_seconds = {}
         use_vieneu = voice.startswith("vieneu-")
-        text = spoken_text(text, support_cues=use_vieneu)
+        with measure_tts_phase(phases, "text_prepare"):
+            text = spoken_text(text, support_cues=use_vieneu)
         if not text:
             raise AIError("Cần có văn bản để tạo giọng nói.")
         if emotion not in {None, "", "neutral"}:
@@ -566,12 +573,9 @@ class VietnameseTTS:
             check()
         target = Path(output_path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        started = time.monotonic()
         selected = self._piper_selection(voice)
         with tempfile.TemporaryDirectory(dir=target.parent) as directory:
             original = Path(directory) / "speech.wav"
-            if use_vieneu and not any(profile["id"] == voice for profile in vieneu_voices(self.vieneu_dir)):
-                raise AIError("Giọng VieNeu đã chọn chưa sẵn sàng.")
             espeak_voice = next((preset[4] for preset in _ESPEAK_VOICES if preset[0] == voice), None)
             if not (use_vieneu or selected or espeak_voice):
                 raise AIError("Giọng tiếng Việt đã chọn không hợp lệ.")
@@ -579,28 +583,33 @@ class VietnameseTTS:
             _LOGGER.debug("Bắt đầu tổng hợp giọng %s (%s)", voice, provider)
             try:
                 if use_vieneu:
-                    self._synthesize_vieneu(text, voice, original, check)
+                    self._synthesize_vieneu(text, voice, original, check, phases)
                 elif selected:
-                    self._synthesize_piper(text, *selected, original, rate)
+                    with measure_tts_phase(phases, "synthesis"):
+                        self._synthesize_piper(text, *selected, original, rate, check)
                 else:
-                    self._synthesize_espeak(text, espeak_voice, original, rate, check)
+                    with measure_tts_phase(phases, "synthesis"):
+                        self._synthesize_espeak(text, espeak_voice, original, rate, check)
                 if check:
                     check()
                 sample_rate, frames = self._wave_info(original)
                 adjusted_rate = rate if use_vieneu else 1.0
                 if not math.isclose(pitch, 0.0, abs_tol=0.0001) or not math.isclose(adjusted_rate, 1.0):
                     shifted = Path(directory) / "shifted.wav"
-                    self._adjust_voice(original, shifted, sample_rate, pitch, adjusted_rate, check)
+                    with measure_tts_phase(phases, "ffmpeg"):
+                        self._adjust_voice(original, shifted, sample_rate, pitch, adjusted_rate, check)
                     sample_rate, frames = self._wave_info(shifted)
                     original = shifted
                 if check:
                     check()
                 original.replace(target)
             except (AIError, OSError) as error:
-                self._models.record(voice, time.monotonic() - started, None)
+                self._models.record(voice, time.perf_counter() - started, None)
                 _LOGGER.warning("Tổng hợp giọng %s (%s) thất bại (%s)", voice, provider, type(error).__name__)
                 raise
-        elapsed = time.monotonic() - started
+            finally:
+                phases["total"] = time.perf_counter() - started
+        elapsed = time.perf_counter() - started
         self._models.record(voice, elapsed, frames / sample_rate)
         _LOGGER.debug("Tổng hợp giọng %s (%s) hoàn tất sau %.2f giây", voice, provider, elapsed)
 
@@ -614,11 +623,23 @@ class VietnameseTTS:
         except (OSError, EOFError, wave.Error) as error:
             raise AIError("Bộ tổng hợp giọng nói tạo tệp WAV không hợp lệ.") from error
 
-    def _synthesize_piper(self, text: str, voice: str, speaker: int | None, output: Path, rate: float) -> None:
+    def _synthesize_piper(self, text: str, voice: str, speaker: int | None, output: Path, rate: float,
+                          check: Check | None = None) -> None:
         if self.voice_dir is None:
             raise AIError("PIPER_VOICE_DIR không hợp lệ. Sửa đường dẫn trong .env.")
         if not self._piper_installed(voice):
             raise AIError(f"Hãy cài Piper và tải giọng {voice} vào {self.voice_dir}.")
+        interrupted = None
+
+        def check_request():
+            nonlocal interrupted
+            if check is not None:
+                try:
+                    check()
+                except Exception as error:
+                    interrupted = error
+                    raise
+
         try:
             import onnxruntime as ort
             from piper_tts import PiperVoice, SynthesisConfig
@@ -659,45 +680,78 @@ class VietnameseTTS:
                 loaded = None
                 try:
                     with self._models.use(key, voice, estimated, lambda: load(want_cuda)) as loaded:
+                        check_request()
                         config = SynthesisConfig(
                             speaker_id=speaker, length_scale=loaded.value.config.length_scale / rate,
                             sentence_silence=0.14, volume=0.90,
                         )
                         with wave.open(str(output), "wb") as wav_file:
+                            if check is not None:
+                                write_frames = wav_file.writeframes
+
+                                def checked_frames(data):
+                                    check_request()
+                                    write_frames(data)
+
+                                # Keep the SDK's exact audio and silence handling.
+                                wav_file.writeframes = checked_frames
                             loaded.value.synthesize_wav(text, wav_file, syn_config=config)
                     return
                 except Exception as error:
-                    if not want_cuda or (loaded is not None and loaded.device != "cuda") or not Transcriber._is_cuda_error(error):
+                    if (error is interrupted or not want_cuda or (loaded is not None and loaded.device != "cuda")
+                            or not Transcriber._is_cuda_error(error)):
                         raise
                     self._models.disable_cuda(key)
                     loaded = None
                     _LOGGER.warning("CUDA Piper gặp lỗi (%s). Thử lại cùng trọng số trên CPU.", type(error).__name__)
         except Exception as error:
+            if error is interrupted:
+                raise
             raise AIError(f"Piper không thể tạo giọng {voice}: {error}") from error
 
-    def _synthesize_vieneu(self, text: str, voice: str, output: Path, check: Check | None) -> None:
-        if not vieneu_available(self.vieneu_dir):
-            raise AIError("Thiếu VieNeu v3 Turbo cục bộ. Hãy tải mô hình và bộ giải mã từ download_models.bat.")
-        import numpy as np
+    def _synthesize_vieneu(self, text: str, voice: str, output: Path, check: Check | None,
+                          phases: dict[str, float]) -> None:
+        with measure_tts_phase(phases, "sdk_import"):
+            import numpy as np
 
         threads = inference_threads()
+        if configured := os.getenv("VIENEU_CPU_THREADS", "").strip():
+            try:
+                threads = int(configured)
+            except ValueError:
+                threads = 0
+            if not 1 <= threads <= 8:
+                raise AIError("VIENEU_CPU_THREADS phải là số nguyên từ 1 đến 8.")
+            threads = min(threads, os.cpu_count() or 1)
 
         def load():
             try:
-                return VieNeuPresets(self.vieneu_dir, threads=threads), "cpu"
+                model = VieNeuPresets(self.vieneu_dir, threads=threads, phases=phases)
+            except VieNeuError as error:
+                raise AIError(str(error)) from error
             except Exception as error:
                 raise AIError("Không thể nạp mô hình VieNeu và bộ giải mã cục bộ. Kiểm tra phiên bản và tệp mô hình.") from error
+            _LOGGER.info("VieNeu ONNX fp32 · CPU %s luồng · giải mã %s.", threads,
+                         "theo khối" if model.streaming_codec else "toàn đoạn")
+            return model, "cpu"
 
         try:
-            stamps = asset_stamp(vieneu_files(self.vieneu_dir))
+            with measure_tts_phase(phases, "model_check"):
+                if not vieneu_available(self.vieneu_dir):
+                    raise AIError("Thiếu VieNeu v3 Turbo cục bộ. Hãy tải mô hình và bộ giải mã từ download_models.bat.")
+                required = vieneu_files(self.vieneu_dir)
+                streaming = vieneu_streaming_files(self.vieneu_dir)
+                stamps = asset_stamp(required + streaming)
             key = ("vieneu", stamps, threads)
             self._loaded_keys.add(key)
             estimated = 3 * sum(item[1] for item in stamps) + 128 * 1024**2
+            model_started = time.perf_counter()
             with self._models.use(key, "VieNeu v3 Turbo", estimated, load) as loaded:
+                phases["model_get"] = time.perf_counter() - model_started
                 if voice not in loaded.value.presets:
                     raise AIError(f"Không tìm thấy giọng VieNeu đã chọn: {voice}.")
                 try:
-                    audio = np.asarray(loaded.value.generate(text, voice, check), dtype=np.float32)
+                    audio = np.asarray(loaded.value.generate(text, voice, check, phases=phases), dtype=np.float32)
                 except VieNeuError as error:
                     raise AIError(str(error)) from error
             if audio.ndim != 1 or not audio.size or not np.isfinite(audio).all():
@@ -706,9 +760,10 @@ class VietnameseTTS:
             if peak <= 0:
                 raise ValueError("VieNeu tạo âm thanh im lặng.")
             audio = audio * min(1.0, 0.90 / peak)
-            with wave.open(str(output), "wb") as wav_file:
-                wav_file.setparams((1, 2, VIENEU_SAMPLE_RATE, 0, "NONE", "not compressed"))
-                wav_file.writeframes((audio * 32767.0).astype("<i2").tobytes())
+            with measure_tts_phase(phases, "wav_write"):
+                with wave.open(str(output), "wb") as wav_file:
+                    wav_file.setparams((1, 2, VIENEU_SAMPLE_RATE, 0, "NONE", "not compressed"))
+                    wav_file.writeframes((audio * 32767.0).astype("<i2").tobytes())
         except (OSError, ValueError, wave.Error) as error:
             raise AIError(f"VieNeu không thể ghi lời thoại: {error}") from error
 
@@ -748,7 +803,7 @@ class VietnameseTTS:
         self._cache_keys.clear()
 
     def performance(self) -> dict:
-        return self._models.snapshot()
+        return {**self._models.snapshot(), "last_phase_seconds": self._last_phase_seconds.copy()}
 
     @staticmethod
     def _run(

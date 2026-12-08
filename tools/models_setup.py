@@ -121,7 +121,8 @@ def verify(root: Path, entries: list[dict]) -> bool:
 
 
 def install_hf(repo: str, target: Path, required: set[str], *, manifest_name=".verified.json",
-               token: str | None = None, flatten: bool = False, include_all: bool = False) -> None:
+               token: str | None = None, flatten: bool = False, include_all: bool = False,
+               revision: str | None = None) -> None:
     from huggingface_hub import HfApi, snapshot_download
 
     manifest_path = target / manifest_name
@@ -130,14 +131,15 @@ def install_hf(repo: str, target: Path, required: set[str], *, manifest_name=".v
             recorded = json.loads(manifest_path.read_text(encoding="utf-8"))
             expected_names = {PurePosixPath(name).name if flatten else name for name in required}
             actual_names = {entry["path"] for entry in recorded["files"]}
-            if recorded["repo"] == repo and expected_names <= actual_names and verify(target, recorded["files"]):
+            if (recorded["repo"] == repo and (revision is None or recorded["revision"] == revision)
+                    and expected_names <= actual_names and verify(target, recorded["files"])):
                 print(f"Đã xác minh mô hình hiện có: {repo}.")
                 return
         except (OSError, TypeError, ValueError, KeyError):
             pass
-    info = HfApi().model_info(repo, token=token, files_metadata=True)
+    info = HfApi().model_info(repo, revision=revision, token=token, files_metadata=True)
     available = {item.rfilename: item for item in info.siblings or []}
-    if not info.sha or not required <= available.keys():
+    if not info.sha or (revision is not None and info.sha != revision) or not required <= available.keys():
         raise RuntimeError(f"Danh sách tệp chính thức của {repo} không có đủ mô hình cần thiết.")
     selected = sorted(available.keys() if include_all else required)
     files = []
@@ -215,7 +217,10 @@ def _voice_install_lock(path: Path, check=None):
 
 
 def install_vieneu(models: Path, *, target: Path | None = None) -> None:
-    from backend.tts_models import VIENEU_CODEC_FILES, VIENEU_CODEC_REPO, VIENEU_GRAPH_FILES, VIENEU_MODEL_REPO, VIENEU_VERSION
+    from backend.tts_models import (
+        VIENEU_CODEC_FILES, VIENEU_CODEC_REPO, VIENEU_CODEC_STREAM_FILES, VIENEU_GRAPH_FILES,
+        VIENEU_MODEL_REPO, VIENEU_VERSION,
+    )
     from backend.system import CREATE_NO_WINDOW, prepare_child_python
 
     target = target or settings_path("VIENEU_MODEL_DIR", str(models / "vieneu-v3-turbo"))
@@ -227,7 +232,19 @@ def install_vieneu(models: Path, *, target: Path | None = None) -> None:
         if not sdk_ready and (getattr(sys, "frozen", False) or sys.prefix == sys.base_prefix):
             raise RuntimeError("Cần môi trường có SDK VieNeu-TTS. Chạy install.bat hoặc dùng bản đóng gói đã cài SDK.")
         install_hf(VIENEU_MODEL_REPO, target, {f"onnx_update/{name}" for name in VIENEU_GRAPH_FILES}, token=False)
-        install_hf(VIENEU_CODEC_REPO, target / "codec", set(VIENEU_CODEC_FILES), token=False)
+        codec = target / "codec"
+        install_hf(VIENEU_CODEC_REPO, codec, set(VIENEU_CODEC_FILES), token=False)
+        try:
+            # The two decoder graphs share external weights. Extend the
+            # verified base revision without fetching those weights again.
+            revision = json.loads((codec / ".verified.json").read_text(encoding="utf-8"))["revision"]
+            if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{40}", revision):
+                raise ValueError("Manifest MOSS chưa có mã phiên bản hợp lệ.")
+            install_hf(VIENEU_CODEC_REPO, codec, set(VIENEU_CODEC_STREAM_FILES),
+                       manifest_name=".streaming-verified.json", token=False, revision=revision)
+        except (OSError, ValueError, KeyError, RuntimeError) as error:
+            print("Cảnh báo · Không tải được bộ giải mã VieNeu theo khối. Dùng bộ giải mã cục bộ toàn đoạn. "
+                  f"{redact(str(error))}", file=sys.stderr)
         if not sdk_ready:
             command, environment = prepare_child_python([
                 sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input", "install",

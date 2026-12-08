@@ -40,6 +40,9 @@ const voiceStates = {
 const activeVoiceStates = new Set(['queued', 'processing']);
 const retryVoiceStates = new Set(['failed', 'cancelled']);
 const terminalVoiceStates = new Set(['completed', ...retryVoiceStates]);
+const VOICE_POLL_START = 600;
+const VOICE_POLL_MAX = 8000;
+let lastVoiceStatus = Promise.resolve();
 
 function voiceTaskPath(id) {
   if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) {
@@ -56,25 +59,43 @@ function taskSnapshot(task) {
   return { ...task, status };
 }
 
+function readVoiceStatus(path, signal) {
+  // An installation and a preview can share the page. Serialize their status checks.
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    lastVoiceStatus = lastVoiceStatus.then(() => {
+      signal.throwIfAborted();
+      return request(path, { signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) });
+    }).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
 async function awaitVoiceTask(task, signal, onUpdate) {
   let current = taskSnapshot(task);
-  let retryDelay = 1100;
+  if (!activeVoiceStates.has(current.status)) return current;
+  const path = voiceTaskPath(task.id);
+  let delay = VOICE_POLL_START;
+  onUpdate(current);
   while (activeVoiceStates.has(current.status)) {
-    onUpdate(current);
-    await wait(retryDelay, signal);
-    let response;
+    await wait(delay, signal);
+    let next;
     try {
-      response = await request(voiceTaskPath(task.id), { signal });
+      next = taskSnapshot(await readVoiceStatus(path, signal));
+      signal.throwIfAborted();
     } catch (error) {
       if (signal.aborted) throw error;
       if (!(error instanceof RequestError)) throw new Error('Máy chủ trả về dữ liệu giọng nói không hợp lệ.');
       if (error.status && error.status < 500 && error.status !== 429) throw error;
-      current = { ...current, message: 'Tạm thời chưa đọc được tiến trình. Đang kết nối lại.' };
-      retryDelay = 3000;
-      continue;
+      next = { ...current, message: 'Tạm thời chưa đọc được tiến trình. Đang kết nối lại.' };
+      delay = Math.max(delay, 1500);
     }
-    current = taskSnapshot(response);
-    retryDelay = 1100;
+    if (activeVoiceStates.has(next.status) && (next.status !== current.status || next.message !== current.message)) {
+      onUpdate(next);
+    }
+    delay = next.status === current.status ? Math.min(delay * 2, VOICE_POLL_MAX) : VOICE_POLL_START;
+    current = next;
   }
   return current;
 }

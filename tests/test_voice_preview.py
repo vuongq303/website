@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -36,7 +37,26 @@ class PreviewTests(unittest.TestCase):
             result = main.public_preview(ready, self.path)
         self.assertEqual(result["status"], "failed")
         self.assertNotIn("url", result)
-        invalidate.assert_called_once_with(self.item["id"], owner_id=1, error=result["error"])
+        invalidate.assert_called_once_with(self.item["id"], owner_id=1, error=result["error"], db=None)
+
+    def test_repeated_submission_requires_the_same_settings_and_model(self):
+        directory = self.path / "previews" / self.item["id"]
+        directory.mkdir(parents=True)
+        request = directory / "request.json"
+        request.write_text(json.dumps({"volume": 0.8, "audio_key": "current"}), encoding="utf-8")
+        write_sample(directory / "preview.wav")
+        key = voice_preview.preview_request_key(self.item, {"volume": 0.8})
+        candidate = {**self.item, "state": "ready"}
+        with patch.object(main, "WORK", self.path), patch.object(main.STORE, "matching_previews", return_value=[candidate]):
+            result = main.match_voice_preview(None, self.item, key, self.path / "current.wav")
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["id"], self.item["id"])
+            self.assertTrue(result["cached"])
+            self.assertIsNone(main.match_voice_preview(None, self.item, key, self.path / "old-model.wav"))
+            different_key = voice_preview.preview_request_key(self.item, {"volume": 1.0})
+            self.assertIsNone(main.match_voice_preview(None, self.item, different_key, self.path / "current.wav"))
+            candidate["state"] = "running"
+            self.assertEqual(main.match_voice_preview(None, self.item, key, None)["status"], "processing")
 
     def test_preview_cache_reuses_output_and_separates_parameters(self):
         class ExampleAdapter:

@@ -56,16 +56,25 @@ def _volume(details: dict) -> float:
     return 1.0 if volume is None else float(volume)
 
 
-def _cache_path(tts, item: dict, details: dict) -> Path:
+def _fingerprint(item: dict, details: dict, model: str | None) -> str:
     content = [
-        "preview-pcm16-1", str(item["owner_id"]), "vi", item["text"], item["voice"], tts.cache_key(item["voice"]),
-        float(item["rate"]), float(item["pitch"]), _volume(details), details.get("emotion") or "neutral",
+        "preview-pcm16-1", str(item["owner_id"]), "vi", item["text"], item["voice"], model,
+        float(item["rate"]), float(item["pitch"]) or 0.0, _volume(details) or 0.0,
+        details.get("emotion") or "neutral",
     ]
-    key = hashlib.sha256(json.dumps(content, ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest()
-    return CACHE / f"{key}.wav"
+    return hashlib.sha256(json.dumps(content, ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest()
 
 
-def _publish_cached(source: Path, output: Path, check) -> bool:
+def preview_request_key(item: dict, details: dict) -> str:
+    # Use the same id before and during a model download or replacement.
+    return _fingerprint(item, details, None)
+
+
+def preview_cache_path(tts, item: dict, details: dict) -> Path:
+    return CACHE / f"{_fingerprint(item, details, tts.cache_key(item['voice']))}.wav"
+
+
+def publish_cached_preview(source: Path, output: Path, check) -> bool:
     if not playable_audio(source):
         return False
     with tempfile.TemporaryDirectory(prefix=".preview-", dir=output.parent) as folder:
@@ -96,7 +105,7 @@ def reuse_cached_preview(item: dict, details: dict, output: Path, check) -> bool
     tts = VietnameseTTS()
     if not any(voice["id"] == item["voice"] and voice["available"] for voice in tts.voices()):
         return False
-    return _publish_cached(_cache_path(tts, item, details), output, check)
+    return publish_cached_preview(preview_cache_path(tts, item, details), output, check)
 
 
 @contextmanager
@@ -147,9 +156,9 @@ def synthesize_preview(tts, item: dict, details: dict, output: Path, check) -> b
     from .pipeline import write_speech_preview
 
     CACHE.mkdir(parents=True, exist_ok=True)
-    path = _cache_path(tts, item, details)
+    path = preview_cache_path(tts, item, details)
     with _cache_lock(path, check):
-        if _publish_cached(path, output, check):
+        if publish_cached_preview(path, output, check):
             return True
 
         with tempfile.TemporaryDirectory(prefix=".preview-", dir=output.parent) as folder:

@@ -981,7 +981,7 @@ def preserve_segment_cache(files: JobFiles, timeline: dict) -> None:
 
 
 def remake_segment_voice(files: JobFiles, timeline: dict, line_id: str, target: Path, check: Check,
-                         *, progress=None) -> Path:
+                         *, progress=None, tts: VietnameseTTS | None = None) -> Path:
     """Materialize one saved cue and render its preview without assembling the video."""
     from .speakers import speaker_id
 
@@ -992,7 +992,9 @@ def remake_segment_voice(files: JobFiles, timeline: dict, line_id: str, target: 
     index, line = selected
     if not line["translation"].strip() or not line["start"] < line["end"]:
         raise AIError("Đoạn thoại cần có nội dung và thời gian hợp lệ.")
-    tts = VietnameseTTS()
+    owns_tts = tts is None
+    if owns_tts:
+        tts = VietnameseTTS()
     catalog = tts.voices(include_downloadable=True)
     voice = resolve_segment_voice(timeline, line, files.options, catalog)
     identity = speaker_id(line)
@@ -1006,8 +1008,9 @@ def remake_segment_voice(files: JobFiles, timeline: dict, line_id: str, target: 
         timing = media.speech_timing_identity()
         ready = _fill_speech_cues(timeline, lines, [cue], tts, providers, files.cue_cache, timing, check)
     finally:
-        log_tts_metrics(tts)
-        tts.close()
+        if owns_tts:
+            log_tts_metrics(tts)
+            tts.close()
     write_speech_preview(files.cue_cache / ready[index]["path"], target, _volume(line), check)
     return target
 

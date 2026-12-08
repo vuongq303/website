@@ -100,7 +100,9 @@ Trong **Bản dịch và dòng thời gian**, bạn có thể dùng giọng tự
 
 Bạn có thể **Hủy** yêu cầu nghe thử khi đang chờ hoặc đang xử lý và **Thử lại** sau lỗi hoặc khi đã hủy. Mỗi lần thử lại có mã tác vụ mới. API trạng thái dùng `queued`, `processing`, `completed`, `failed` và `cancelled`. Bản nghe thử chỉ chuyển sang `completed` khi MySQL đã ghi nhận kết quả và WAV qua kiểm tra. Cài mô hình trả riêng `action: install` khi hoàn tất.
 
-Worker dùng lại WAV nghe thử của cùng tài khoản khi văn bản, giọng, phiên bản mô hình và các thiết lập âm thanh khớp. `VIDEO_WORKER_PREVIEW_TIMEOUT` giới hạn lượt tạo giọng theo giây, mặc định 180. Khi cần tải mô hình, giới hạn dùng thêm `VIDEO_VOICE_DOWNLOAD_TIMEOUT`. [Kiểm thử nghe thử giọng](docs/benchmarks/voice-preview.md)
+Các lần bấm nghe thử với cùng nội dung, giọng và thiết lập dùng chung tác vụ đang chờ hoặc đang chạy. API có thể trả ngay WAV từ cache riêng của tài khoản nếu phiên bản mô hình cũng khớp. Với nội dung mới, worker giữ mô hình trong tiến trình TTS giữa các lượt nghe thử và giải phóng sau `VIDEO_TTS_IDLE_SECONDS` giây nhàn rỗi, khi thiếu RAM hoặc khi cần chuyển sang công đoạn AI khác. Mặc định thời gian nhàn rỗi là 180 giây.
+
+`VIDEO_WORKER_PREVIEW_TIMEOUT` mặc định giới hạn lượt tạo giọng trong 180 giây. Lượt cần tải mô hình dùng thêm giới hạn `VIDEO_VOICE_DOWNLOAD_TIMEOUT`. Dòng `Hồ sơ TTS` trong console ghi riêng thời gian chờ, khởi động tiến trình, chuẩn bị mô hình, tạo WAV và cập nhật MySQL. [Kiểm thử hiệu suất trước và sau](docs/benchmarks/tts-performance.md)
 
 Worker tự dọn bản âm thanh trung gian hết hạn khi dự án không có tác vụ đang chạy, chờ hoặc tạm dừng. `VIDEO_SPEECH_CACHE_HOURS` đặt tuổi tối thiểu trước khi dọn, mặc định 24 giờ. Các bản âm thanh còn được timeline hoặc kết quả công đoạn sử dụng được giữ lại. Để yêu cầu dọn cache giọng đọc của một dự án, thay mã mẫu bằng mã dự án trong URL.
 

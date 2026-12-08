@@ -780,16 +780,17 @@ class Store:
         return workers
 
     @staticmethod
-    def _insert_preview(db, preview_id, owner_id, text, voice, rate, pitch):
+    def _insert_preview(db, preview_id, owner_id, text, voice, rate, pitch, *, ready=False):
         db.execute(
             """INSERT INTO preview_tasks(id, owner_id, text, voice, rate, pitch, state)
-               VALUES (%s, %s, %s, %s, %s, %s, 'pending')""",
-            (preview_id, owner_id, text, voice, rate, pitch),
+               VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+            (preview_id, owner_id, text, voice, rate, pitch, "ready" if ready else "pending"),
         )
 
     @staticmethod
-    def _preview(db, preview_id, *, owner_id=None, lock=False):
-        query = "SELECT * FROM preview_tasks WHERE id = %s"
+    def _preview(db, preview_id, *, owner_id=None, lock=False, snapshot=False):
+        columns = "id, owner_id, voice, state, error" if snapshot else "*"
+        query = f"SELECT {columns} FROM preview_tasks WHERE id = %s"
         params = [preview_id]
         if owner_id is not None:
             query += " AND owner_id = %s"
@@ -798,14 +799,26 @@ class Store:
             query += " FOR UPDATE"
         return _record(db.execute(query, params).fetchone())
 
-    def enqueue_preview(self, preview_id, text, voice, rate, pitch, *, owner_id=None):
-        with self.connect() as db:
-            self._insert_preview(db, preview_id, owner_id, text, voice, rate, pitch)
-            return self._preview(db, preview_id)
+    def enqueue_preview(self, preview_id, text, voice, rate, pitch, *, owner_id=None, db=None, ready=False):
+        with (self.connect() if db is None else nullcontext(db)) as connection:
+            self._insert_preview(connection, preview_id, owner_id, text, voice, rate, pitch, ready=ready)
 
-    def get_preview(self, preview_id, *, owner_id=None):
+    @staticmethod
+    def matching_previews(db, item):
+        # Fresh ready rows remain inside even the shortest configured retention period.
+        return db.execute(
+            """SELECT id, owner_id, voice, state, error FROM preview_tasks
+               WHERE owner_id = %s AND CAST(voice AS BINARY) = CAST(%s AS BINARY)
+                 AND CAST(text AS BINARY) = CAST(%s AS BINARY) AND rate = %s AND pitch = %s
+                 AND (state IN ('pending', 'running') OR
+                     (state = 'ready' AND updated_at >= TIMESTAMPADD(MINUTE, -1, NOW(6))))
+               ORDER BY created_at DESC""",
+            (item["owner_id"], item["voice"], item["text"], item["rate"], item["pitch"]),
+        ).fetchall()
+
+    def get_preview(self, preview_id, *, owner_id=None, snapshot=False):
         with self.connect() as db:
-            return self._preview(db, preview_id, owner_id=owner_id)
+            return self._preview(db, preview_id, owner_id=owner_id, snapshot=snapshot)
 
     def get_preview_state(self, preview_id):
         with self.connect() as db:
@@ -836,16 +849,15 @@ class Store:
             )
             return self._preview(db, preview_id)
 
-    def invalidate_preview(self, preview_id, *, owner_id, error):
+    def invalidate_preview(self, preview_id, *, owner_id, error, db=None):
         if owner_id is None:
             return None
-        with self.connect() as db:
-            db.execute(
+        with (self.connect() if db is None else nullcontext(db)) as connection:
+            return connection.execute(
                 """UPDATE preview_tasks SET state = 'failed', error = %s, updated_at = NOW(6)
                    WHERE id = %s AND owner_id = %s AND state = 'ready'""",
                 (error, preview_id, owner_id),
-            )
-            return self._preview(db, preview_id, owner_id=owner_id)
+            ).rowcount
 
     def retry_preview(self, preview_id, new_id, *, owner_id):
         """Return the failed/cancelled task's one replacement, or the current task if retry is inapplicable."""

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from time import monotonic as _monotonic
+
+_IMPORT_STARTED = _monotonic()
+
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -30,6 +34,7 @@ from .system import (
     CREATE_NO_WINDOW, DATA, MODELS, ORIGINALS, OUTPUT, ROOT, WORK, ensure_storage,
     prepare_child_python, resource_status, stop_subprocess,
 )
+from .tts_worker import InferenceResources
 
 
 LOGGER = logging.getLogger(__name__)
@@ -44,6 +49,7 @@ PROGRESS_LOG_SECONDS = 5
 GIB = 1024**3
 PERFORMANCE_SLOTS = {"economy": 1, "balanced": 2, "high": 4}
 DEVICE_STAGES = {"separate", "transcribe", "diarize"}
+HEAVY_STAGES = DEVICE_STAGES | {"translate", "synthesize"}
 ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 SOURCE_PATTERN = re.compile(r"source\.(mp4|mkv|avi|mov|webm)")
 
@@ -134,6 +140,12 @@ class ResourceMonitor:
             try:
                 resources = resource_status()
                 resources["ram_budget_available_bytes"] = _memory_budget(resources["memory"]["available_bytes"] or 0)
+                if os.name == "nt":
+                    try:
+                        paging = psutil.swap_memory()
+                        resources["pagefile"] = {"total_bytes": paging.total, "used_bytes": paging.used}
+                    except (OSError, psutil.Error):
+                        pass
                 resources["server_slots"] = _stage_slots(resources, self.mode)
                 resources["performance_mode"] = self.mode
                 resources["auto_device"] = "cuda" if self.mode != "economy" and _gpu_slots(resources) else "cpu"
@@ -162,12 +174,15 @@ def _log_resources(resources: dict) -> None:
         f"{_format_metric(item.get('memory_used_bytes'), GIB, ' GiB')} / "
         f"{_format_metric(item.get('memory_total_bytes'), GIB, ' GiB')}" for item in gpu
     )
+    paging = resources.get("pagefile")
+    pagefile = (f" · Pagefile {_format_metric(paging['used_bytes'], GIB, ' GiB')} / "
+                f"{_format_metric(paging['total_bytes'], GIB, ' GiB')}") if paging else ""
     LOGGER.info("Hiệu suất %s · tối đa %s tác vụ đồng thời theo tài nguyên · tự động chọn %s · "
-                "CPU %s · RAM %s / %s · GPU %s · chờ %s video, %s yêu cầu giọng đọc.",
+                "CPU %s · RAM %s / %s%s · GPU %s · chờ %s video, %s yêu cầu giọng đọc.",
                 resources["performance_mode"], resources["server_slots"], resources["auto_device"].upper(),
                 _format_metric(cpu.get("usage_percent"), unit="%"),
                 _format_metric(memory.get("used_bytes"), GIB, " GiB"),
-                _format_metric(memory.get("total_bytes"), GIB, " GiB"), cards or "chưa phát hiện",
+                _format_metric(memory.get("total_bytes"), GIB, " GiB"), pagefile, cards or "chưa phát hiện",
                 jobs, previews)
 
 
@@ -366,7 +381,17 @@ def _execute_stage(job: dict, claim_id: str, stop) -> None:
                        job_id, stage, time.monotonic() - started)
 
 
-def _execute_preview(item: dict, claim_id: str, stop) -> None:
+def _record_tts_profile(tts, before: dict, profile: dict) -> None:
+    after = tts.performance()
+    for key in ("model_loads", "model_cache_hits", "model_load_seconds", "generation_seconds", "audio_seconds"):
+        profile[key] = after[key] - before[key]
+    profile.update(model=after["model"], device=after["device"], resident_models=after["resident_models"])
+    phases = after.get("last_phase_seconds")
+    if phases and phases != before.get("last_phase_seconds"):
+        profile["adapter_phases"] = phases
+
+
+def _execute_preview(item: dict, claim_id: str, stop, *, resident_tts=None, profile=None) -> None:
     from .ai import VietnameseTTS
     from .pipeline import log_tts_metrics
     from .voice_preview import playable_audio, preview_details, synthesize_preview
@@ -375,6 +400,7 @@ def _execute_preview(item: dict, claim_id: str, stop) -> None:
     if not ID_PATTERN.fullmatch(preview_id):
         return
     started = time.monotonic()
+    profile = {} if profile is None else profile
     directory = WORK / "previews" / preview_id
     output, failure = directory / "preview.wav", directory / "error.json"
 
@@ -403,27 +429,49 @@ def _execute_preview(item: dict, claim_id: str, stop) -> None:
             temporary.mkdir(exist_ok=True)
             pending_audio = temporary / "preview.wav"
             if action == "regenerate":
-                _regenerate_preview(item, details, pending_audio, check, progress)
-            else:
-                tts = VietnameseTTS()
+                phase = time.monotonic()
+                before = resident_tts.performance() if resident_tts is not None else None
                 try:
-                    tts.ensure_voice(item["voice"], progress=progress, check=check)
+                    _regenerate_preview(item, details, pending_audio, check, progress, tts=resident_tts)
+                finally:
+                    profile["synthesis_total"] = time.monotonic() - phase
+                    if before is not None:
+                        _record_tts_profile(resident_tts, before, profile)
+            else:
+                tts = resident_tts if resident_tts is not None else VietnameseTTS()
+                before = tts.performance()
+                try:
+                    phase = time.monotonic()
+                    try:
+                        tts.ensure_voice(item["voice"], progress=progress, check=check)
+                    finally:
+                        profile["model_check"] = time.monotonic() - phase
                     check()
                     if action == "install":
                         (directory / "installed").touch()
                     else:
                         progress("Đang tạo bản nghe thử giọng đọc.")
-                        if synthesize_preview(tts, item, details, pending_audio, check):
+                        phase = time.monotonic()
+                        try:
+                            cache_hit = synthesize_preview(tts, item, details, pending_audio, check)
+                        finally:
+                            profile["synthesis_total"] = time.monotonic() - phase
+                        profile["disk_cache"] = cache_hit
+                        if cache_hit:
                             (directory / "cache-hit").touch()
                             progress("Đã dùng lại âm thanh nghe thử từ cache.")
                 finally:
-                    log_tts_metrics(tts)
-                    tts.close()
+                    _record_tts_profile(tts, before, profile)
+                    if resident_tts is None:
+                        log_tts_metrics(tts)
+                        tts.close()
             if action != "install":
+                phase = time.monotonic()
                 if not playable_audio(pending_audio):
                     raise RuntimeError("Tệp nghe thử rỗng hoặc hỏng. Hãy thử lại hoặc chọn giọng khác.")
                 check(verify_claim=True)
                 pending_audio.replace(output)
+                profile["publish_wav"] = time.monotonic() - phase
         check(verify_claim=True)
         failure.unlink(missing_ok=True)
     except StageInterrupted:
@@ -437,9 +485,14 @@ def _execute_preview(item: dict, claim_id: str, stop) -> None:
                          preview_id, time.monotonic() - started, detail)
         if directory.is_dir():
             write_json(failure, {"error": detail})
+        phase = time.monotonic()
         STORE.finish_preview(preview_id, claim_id, "failed", error=detail)
+        profile["database_finish"] = time.monotonic() - phase
         return
-    if STORE.finish_preview(preview_id, claim_id, "ready"):
+    phase = time.monotonic()
+    committed = STORE.finish_preview(preview_id, claim_id, "ready")
+    profile["database_finish"] = time.monotonic() - phase
+    if committed:
         LOGGER.info("Tác vụ giọng đọc %s đã sẵn sàng sau %.1f giây.", preview_id, time.monotonic() - started)
 
 
@@ -460,7 +513,7 @@ def _cleanup_preview_task(preview_id: str, claim_id: str, *, cancelled: bool) ->
                 LOGGER.warning("Chưa dọn được tệp tạm nghe thử %s của tác vụ %s.", filename, preview_id)
 
 
-def _regenerate_preview(item, details, output, check, progress):
+def _regenerate_preview(item, details, output, check, progress, *, tts=None):
     from .pipeline import JobFiles, remake_segment_voice
 
     job_id = details.get("job_id")
@@ -478,7 +531,7 @@ def _regenerate_preview(item, details, output, check, progress):
             timeline = json.loads((work / "timeline.json").read_text(encoding="utf-8"))
         files = JobFiles(ORIGINALS / job_id / job["source_name"], work, OUTPUT / job_id,
                          job["options"], job["metadata"])
-        remake_segment_voice(files, timeline, str(details["segment_id"]), output, check, progress=progress)
+        remake_segment_voice(files, timeline, str(details["segment_id"]), output, check, progress=progress, tts=tts)
 
 
 def _relay_task_logs(stream) -> None:
@@ -499,12 +552,48 @@ def _read_task_request() -> tuple[dict, psutil.Process]:
         isinstance(request[key], str) and ID_PATTERN.fullmatch(request[key]) for key in ("id", "claim_id")
     ):
         raise ValueError("Định danh tác vụ không hợp lệ.")
+    return request, _verify_parent(request)
+
+
+def _verify_parent(request: dict) -> psutil.Process:
     if request["parent_pid"] != os.getppid():
         raise ValueError("Tiến trình giám sát tác vụ không hợp lệ.")
     parent = psutil.Process(request["parent_pid"])
     if parent.create_time() != request["parent_created"]:
         raise ValueError("Tiến trình giám sát tác vụ đã thay đổi.")
-    return request, parent
+    return parent
+
+
+def _resident_preview(request: dict, stop: Event, tts) -> dict:
+    started = time.monotonic()
+    preview_id, claim_id = request["id"], request["claim_id"]
+    if not all(isinstance(value, str) and ID_PATTERN.fullmatch(value) for value in (preview_id, claim_id)):
+        raise ValueError("Định danh nghe thử không hợp lệ.")
+    item = STORE.get_preview(preview_id)
+    profile = {"store_fetch": time.monotonic() - started}
+    if item and item["state"] == "running" and item["claim_id"] == claim_id:
+        _execute_preview(item, claim_id, stop, resident_tts=tts, profile=profile)
+    profile["child_wall_seconds"] = time.monotonic() - started
+    try:
+        profile["rss_bytes"] = psutil.Process().memory_info().rss
+    except (OSError, psutil.Error):
+        pass
+    return profile
+
+
+def _tts_main() -> None:
+    from .tts_worker import serve
+
+    try:
+        serve(verify_parent=_verify_parent, execute=_resident_preview, kill_descendants=_kill_descendants,
+              import_seconds=time.monotonic() - _IMPORT_STARTED)
+    except (EOFError, StopIteration):
+        return
+    except Exception:
+        LOGGER.exception("Tiến trình TTS nghe thử đã dừng do lỗi.")
+        raise SystemExit(1) from None
+    finally:
+        STORE.close()
 
 
 def _task_main() -> None:
@@ -626,7 +715,7 @@ def _maintenance(stop: Event) -> None:
 
 
 class Worker:
-    def __init__(self, *, stop=None, monitor=None, pool_slot=0):
+    def __init__(self, *, stop=None, monitor=None, inference=None, pool_slot=0):
         self.id = uuid4().hex
         self.hostname = socket.gethostname()
         self.stop = Event() if stop is None else stop
@@ -635,6 +724,9 @@ class Worker:
         marker = os.environ.get("VIDEO_WORKER_STOP_FILE")
         self.marker = Path(marker).expanduser().resolve() if marker else None
         self.created = psutil.Process().create_time()
+        self.inference = inference if inference is not None else InferenceResources(
+            self.created, self.monitor.mode, _integer_env("VIDEO_TTS_IDLE_SECONDS", 180, 5, 3_600),
+        )
         self.stage_timeout = _integer_env("VIDEO_WORKER_STAGE_TIMEOUT", 43200, 5, 604800)
         self.preview_timeout = _integer_env("VIDEO_WORKER_PREVIEW_TIMEOUT", 180, 5, 3600)
         self.voice_download_timeout = _integer_env("VIDEO_VOICE_DOWNLOAD_TIMEOUT", 1800, 60, 7200)
@@ -737,7 +829,7 @@ class Worker:
             return "finished"
         return "control" if job.get("control") else None
 
-    def _monitor_child(self, process, writer, observed, connection, kind, item, claim_id):
+    def _monitor_child(self, process, interrupt, observed, connection, kind, item, claim_id, *, completion=None):
         from .voice_preview import preview_details
 
         start = time.monotonic()
@@ -753,7 +845,7 @@ class Worker:
                     limit = max(limit, self.voice_download_timeout)
             except (OSError, ValueError):
                 pass
-        while process.poll() is None:
+        while process.poll() is None and (completion is None or not completion.is_done()):
             now = time.monotonic()
             poll_control = now >= next_control
             if poll_control:
@@ -786,17 +878,23 @@ class Worker:
                             reason = "claim_lost"
 
                 if reason is not None:
-                    writer.close()
+                    try:
+                        interrupt()
+                    except OSError:
+                        LOGGER.debug("Không gửi được tín hiệu dừng tác vụ %s.", item["id"], exc_info=True)
                     grace = (self.stop_timeout if reason == "shutdown" else
                              min(self.stop_timeout, CONTROL_STOP_GRACE_SECONDS))
                     stopping_at = now + grace
 
             if stopping_at is not None and now >= stopping_at:
                 break
-            try:
-                process.wait(timeout=0.2)
-            except subprocess.TimeoutExpired:
-                pass
+            if completion is not None:
+                completion.finished.wait(0.1)
+            else:
+                try:
+                    process.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    pass
         return reason
 
     def watch(self, connection, kind, item, claim_id):
@@ -836,7 +934,7 @@ class Worker:
                     LOGGER.exception("Không gửi được thông tin cho tiến trình của tác vụ %s.", item["id"])
                     reason = "crash"
                 else:
-                    reason = self._monitor_child(process, writer, observed, connection, kind, item, claim_id)
+                    reason = self._monitor_child(process, writer.close, observed, connection, kind, item, claim_id)
             finally:
                 try:
                     writer.close()
@@ -927,6 +1025,109 @@ class Worker:
         finally:
             _cleanup_preview_task(preview_id, claim_id, cancelled=cancelled)
 
+    def _watch_resident(self, connection, item, claim_id, resource_wait):
+        preview = self.inference.preview
+        started = time.monotonic()
+        observed = set()
+        cold = False
+        reason = None
+        try:
+            cold = preview.submit(item["id"], claim_id)
+            process = preview.process
+            reason = self._monitor_child(
+                process, lambda: preview.cancel(claim_id), observed, connection, "preview", item, claim_id,
+                completion=preview,
+            )
+        except (OSError, ValueError):
+            LOGGER.exception("Không gửi được tác vụ %s tới tiến trình TTS nghe thử.", item["id"])
+            reason = "crash"
+        finally:
+            if not preview.finished.is_set() and preview.process is not None:
+                if preview.process.poll() is None:
+                    LOGGER.warning("Buộc dừng tiến trình TTS nghe thử %s (%s).", preview.process.pid, reason or "IPC")
+                try:
+                    preview.close(force=True)
+                except (OSError, subprocess.TimeoutExpired):
+                    LOGGER.exception("Không thể xác nhận tiến trình TTS nghe thử đã dừng.")
+                _stop_observed_children(observed)
+
+        state = STORE.get_preview_state(item["id"])
+        cancelled = bool(state and state["state"] == "cancelled")
+        _cleanup_preview_task(item["id"], claim_id, cancelled=cancelled)
+        if cancelled:
+            LOGGER.info("Đã hủy tác vụ nghe thử %s (%s).", item["id"],
+                        "giữ tiến trình TTS" if preview.finished.is_set() else "đã dừng tiến trình")
+        elif state and state["state"] == "running" and state["claim_id"] == claim_id:
+            self.settle_exit("preview", item, claim_id, reason if reason in {"shutdown", "timeout"} else "crash")
+            state = STORE.get_preview_state(item["id"])
+        try:
+            queued = datetime.fromisoformat(item["created_at"])
+            claimed = datetime.fromisoformat(item["updated_at"])
+            queue_wait = max(0.0, (claimed - queued).total_seconds())
+        except (KeyError, TypeError, ValueError):
+            queue_wait = None
+        profile = {
+            **(preview.boot_profile if cold else {}), **(preview.result or {}), "cold": cold,
+            "queue_wait": queue_wait, "resource_wait": resource_wait, "wall_seconds": time.monotonic() - started,
+            "state": state["state"] if state else None,
+        }
+        LOGGER.info("Hồ sơ TTS %s: %s", item["id"], json.dumps(profile, ensure_ascii=False, separators=(",", ":")))
+
+    def _reserve_inference(self, connection, kind, item, claim_id, resource):
+        next_renew = time.monotonic() + HEARTBEAT_SECONDS
+        if resource == "preview":
+            self.inference.set_preview_waiting(True)
+        try:
+            while not self.inference.reserve(resource):
+                if self.shutdown_requested():
+                    self.settle_exit(kind, item, claim_id, "shutdown")
+                    return False
+                if reason := self._control_reason(kind, item, claim_id):
+                    if reason == "control":
+                        self.settle_exit(kind, item, claim_id, reason)
+                    return False
+                if time.monotonic() >= next_renew:
+                    connection.execute("SELECT 1").fetchone()
+                    connection.commit()
+                    if not self.renew_claim(kind, item, claim_id):
+                        return False
+                    self.heartbeat("running", kind, item)
+                    next_renew = time.monotonic() + HEARTBEAT_SECONDS
+                self.stop.wait(0.5)
+            return True
+        finally:
+            if resource == "preview":
+                self.inference.set_preview_waiting(False)
+
+    def _run_assignment(self, connection, kind, item, claim_id):
+        from .voice_preview import preview_details
+
+        if kind == "preview":
+            if self._restore_preview_cache(item, claim_id):
+                return
+            try:
+                action = preview_details(WORK / "previews" / item["id"]).get("action", "preview")
+            except (OSError, ValueError):
+                action = None
+            resource = "preview" if action in {"preview", "regenerate"} else "speech"
+        elif item["stage"] in HEAVY_STAGES and not (
+            item["stage"] == "separate" and item["options"].get("separation") in {"none", "tracks"}
+        ):
+            resource = "speech" if item["stage"] == "synthesize" else "stage"
+        else:
+            self.watch(connection, kind, item, claim_id)
+            return
+
+        waiting_since = time.monotonic()
+        if self._reserve_inference(connection, kind, item, claim_id, resource):
+            try:
+                if resource == "preview":
+                    self._watch_resident(connection, item, claim_id, time.monotonic() - waiting_since)
+                else:
+                    self.watch(connection, kind, item, claim_id)
+            finally:
+                self.inference.release(resource)
+
     def _poll(self):
         next_idle = 0.0
         delay = 0.25
@@ -934,8 +1135,12 @@ class Worker:
             while not self.shutdown_requested():
                 try:
                     now = time.monotonic()
+                    if not self.pool_slot:
+                        self.inference.reclaim_idle()
                     if now >= next_idle:
                         self.heartbeat("idle")
+                        if not self.pool_slot and self.inference.preview.process is not None:
+                            self.inference.reclaim_idle(_memory_budget(psutil.virtual_memory().available))
                         next_idle = now + HEARTBEAT_SECONDS
                     slots = self.monitor.snapshot["server_slots"]
                     if self.pool_slot < slots and self._process_assignment(slots):
@@ -965,8 +1170,8 @@ class Worker:
             with _named_lock(connection, scope, item["id"]) as acquired:
                 if not acquired:
                     self.settle_exit(kind, item, claim_id, "locked")
-                elif kind != "preview" or not self._restore_preview_cache(item, claim_id):
-                    self.watch(connection, kind, item, claim_id)
+                else:
+                    self._run_assignment(connection, kind, item, claim_id)
             return True
 
     def _run_additional_slot(self):
@@ -990,7 +1195,7 @@ class Worker:
         try:
             maintainer.start()
             for index in range(1, slots):
-                worker = Worker(stop=self.stop, monitor=self.monitor, pool_slot=index)
+                worker = Worker(stop=self.stop, monitor=self.monitor, inference=self.inference, pool_slot=index)
                 thread = Thread(target=worker._run_additional_slot, name=f"worker-slot-{index}")
                 thread.start()
                 threads.append(thread)
@@ -999,6 +1204,7 @@ class Worker:
             self.stop.set()
             for thread in threads:
                 thread.join()
+            self.inference.close()
             if maintainer.ident is not None:
                 maintainer.join(timeout=2)
             LOGGER.info("Worker %s đã dừng.", self.id)
@@ -1026,5 +1232,7 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--task"]:
         _task_main()
+    elif sys.argv[1:] == ["--tts"]:
+        _tts_main()
     else:
         main()

@@ -9,6 +9,7 @@ import logging
 import mimetypes
 import os
 import re
+import shutil
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -36,7 +37,9 @@ from .store import Store
 from .system import (
     ORIGINALS, OUTPUT, ROOT, WORK, check_storage, health, resource_status,
 )
-from .voice_preview import playable_audio, preview_details
+from .voice_preview import (
+    playable_audio, preview_cache_path, preview_details, preview_request_key, publish_cached_preview,
+)
 from .web_address import browser_origins, configured_host, configured_port
 
 LOGGER = logging.getLogger(__name__)
@@ -228,7 +231,8 @@ async def log_http_request(request: Request, call_next):
         if request.url.path.startswith("/api/") or request.url.path in {"/health", "/ready"} or status_code >= 400:
             template = getattr(route, "path", None) or "<unmatched>"
             level = logging.ERROR if status_code >= 500 else logging.WARNING if status_code >= 400 else logging.INFO
-            if request.url.path in {"/health", "/ready"} and request.headers.get("user-agent") == "VietDub-Supervisor":
+            if (request.url.path in {"/health", "/ready"} and request.headers.get("user-agent") == "VietDub-Supervisor"
+                    or request.method == "GET" and status_code == 200 and template == "/api/voices/preview/{preview_id}"):
                 level = logging.DEBUG
             LOGGER.log(level, "%s %s HTTP %d · %.1f ms", request.method, template, status_code,
                        (time.monotonic() - started) * 1000, extra={"component": "HTTP"})
@@ -623,32 +627,91 @@ def prepare_preview_request(preview_id, owner_id, details):
 
 def discard_preview_request(directory):
     try:
-        (directory / "owner").unlink(missing_ok=True)
-        (directory / "request.json").unlink(missing_ok=True)
-        directory.rmdir()
+        shutil.rmtree(directory)
     except OSError:
         LOGGER.warning("Không thể dọn thư mục yêu cầu nghe thử chưa được xếp hàng.", exc_info=True)
 
 
+def match_voice_preview(db, item, key, cache_path):
+    for candidate in STORE.matching_previews(db, item):
+        directory = WORK / "previews" / candidate["id"]
+        try:
+            previous = preview_details(directory)
+            same_request = bool(previous and previous.get("action", "preview") == "preview"
+                                and preview_request_key(item, previous) == key)
+        except (OSError, TypeError, ValueError):
+            continue
+        if not same_request:
+            continue
+        if candidate["state"] == "ready" and (cache_path is None or previous.get("audio_key") != cache_path.stem):
+            continue
+        response = public_preview(candidate, directory, db=db)
+        if response["status"] != "failed":
+            if response["status"] == "completed":
+                response["cached"] = True
+            return response
+    return None
+
+
 def enqueue_voice_preview(user, text, voice, rate, pitch, *, details):
     require_processing()
+    started = time.monotonic()
     preview_id = uuid4().hex
+    owner_id = user["id"]
+    item = {"owner_id": owner_id, "text": text, "voice": voice, "rate": rate, "pitch": pitch}
+    direct_preview = details.get("action", "preview") == "preview"
     directory = None
+    committed = False
     try:
-        directory = prepare_preview_request(preview_id, user["id"], details)
-        STORE.enqueue_preview(preview_id, text, voice, rate, pitch, owner_id=user["id"])
+        cache_path = None
+        if direct_preview and not details.get("download"):
+            from .ai import VietnameseTTS
+
+            cache_path = preview_cache_path(VietnameseTTS(), item, details)
+            details = {**details, "audio_key": cache_path.stem}
+        key = preview_request_key(item, details) if direct_preview else None
+        with STORE.connect() as db:
+            lock = db.advisory_lock(key, timeout=3) if key else contextlib.nullcontext(True)
+            with lock as acquired:
+                if not acquired:
+                    raise HTTPException(503, "Một yêu cầu nghe thử giống hệt đang được gửi. Hãy thử lại.")
+                if key and (existing := match_voice_preview(db, item, key, cache_path)):
+                    return existing
+                directory = prepare_preview_request(preview_id, owner_id, details)
+                used_cache = False
+                if cache_path is not None:
+                    try:
+                        used_cache = publish_cached_preview(cache_path, directory / "preview.wav", lambda: None)
+                    except OSError:
+                        LOGGER.warning("Không đọc được cache cho yêu cầu nghe thử %s; chuyển cho worker.",
+                                       preview_id, exc_info=True)
+                if used_cache:
+                    (directory / "cache-hit").touch()
+                database_started = time.monotonic()
+                STORE.enqueue_preview(preview_id, text, voice, rate, pitch, owner_id=owner_id, db=db, ready=used_cache)
+                db.commit()  # Make it visible before another API request acquires the same lock.
+                committed = True
+                database_seconds = time.monotonic() - database_started
+    except HTTPException:
+        raise
     except Exception as exc:
         LOGGER.exception("Không thể đưa yêu cầu nghe thử vào hàng đợi.")
-        if directory is not None:
+        if directory is not None and not committed:
             discard_preview_request(directory)
         raise HTTPException(503, "Hàng đợi nghe thử chưa sẵn sàng.") from exc
+    if used_cache:
+        LOGGER.info("Nghe thử %s · dùng WAV từ cache qua API · MySQL %.1f ms · tổng %.1f ms.",
+                    preview_id, database_seconds * 1000, (time.monotonic() - started) * 1000)
+        return public_preview({**item, "id": preview_id, "state": "ready"}, directory)
+    LOGGER.debug("Đã xếp hàng giọng đọc %s · MySQL %.1f ms · tổng %.1f ms.",
+                 preview_id, database_seconds * 1000, (time.monotonic() - started) * 1000)
     return {"id": preview_id, "status": "queued"}
 
 
-def owned_preview(preview_id, user):
+def owned_preview(preview_id, user, *, snapshot=False):
     uploads.validate_id(preview_id, "Không tìm thấy bản nghe thử.")
     directory = WORK / "previews" / preview_id
-    preview = STORE.get_preview(preview_id, owner_id=user["id"])
+    preview = STORE.get_preview(preview_id, owner_id=user["id"], snapshot=snapshot)
     if preview is None:
         raise HTTPException(404, "Không tìm thấy bản nghe thử.")
     return preview, directory
@@ -656,11 +719,11 @@ def owned_preview(preview_id, user):
 
 @app.get("/api/voices/preview/{preview_id}")
 def preview_status(preview_id: str, user: CurrentUser):
-    preview, directory = owned_preview(preview_id, user)
+    preview, directory = owned_preview(preview_id, user, snapshot=True)
     return public_preview(preview, directory)
 
 
-def public_preview(preview, directory):
+def public_preview(preview, directory, *, db=None):
     identifier, state = preview["id"], preview["state"]
     result = {"id": identifier, "voice": preview["voice"]}
     if state == "pending":
@@ -683,7 +746,7 @@ def public_preview(preview, directory):
             return {**result, "status": "completed", "url": f"/api/voices/preview/{identifier}/audio",
                     "cached": (directory / "cache-hit").is_file()}
         message = "Tệp WAV của bản nghe thử không còn tồn tại hoặc không phát được. Hãy thử tạo lại."
-        STORE.invalidate_preview(identifier, owner_id=preview["owner_id"], error=message)
+        STORE.invalidate_preview(identifier, owner_id=preview["owner_id"], error=message, db=db)
         LOGGER.warning("Bản nghe thử %s đã lưu trạng thái hoàn tất nhưng WAV không phát được.", identifier)
         return {**result, "status": "failed", "error": message}
     return {**result, "status": "failed",
@@ -734,7 +797,7 @@ def retry_voice_preview(preview_id: str, user: CurrentUser):
 
 @app.api_route("/api/voices/preview/{preview_id}/audio", methods=["GET", "HEAD"])
 def preview_audio(preview_id: str, user: CurrentUser):
-    preview, directory = owned_preview(preview_id, user)
+    preview, directory = owned_preview(preview_id, user, snapshot=True)
     if "url" not in public_preview(preview, directory):
         raise HTTPException(404, "Bản nghe thử chưa sẵn sàng.")
     return FileResponse(directory / "preview.wav", media_type="audio/wav")

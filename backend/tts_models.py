@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import date
 from functools import lru_cache
+from importlib.metadata import version
 import importlib.util
 import json
 from pathlib import Path
 import re
 import sys
+from time import perf_counter
 import unicodedata
 
 VIENEU_VERSION = "3.8.7"
@@ -21,11 +24,25 @@ VIENEU_GRAPH_FILES = (
 VIENEU_CODEC_FILES = (
     "moss_audio_tokenizer_decode_full.onnx", "moss_audio_tokenizer_decode_shared.data",
 )
+VIENEU_CODEC_STREAM_FILES = ("moss_audio_tokenizer_decode_step.onnx", "codec_browser_onnx_meta.json")
 VIENEU_SAMPLE_RATE = 48_000
 
 
 class VieNeuError(RuntimeError):
     """An error from the native models while generating audio."""
+
+
+class _VieNeuInterruption(Exception):
+    """Distinguish the caller's cancellation from an SDK failure."""
+
+
+@contextmanager
+def measure_tts_phase(phases: dict[str, float], name: str):
+    started = perf_counter()
+    try:
+        yield
+    finally:
+        phases[name] = phases.get(name, 0.0) + perf_counter() - started
 
 
 _VOICE_DATA = Path("assets") / "voices_v3_turbo.json"
@@ -194,6 +211,16 @@ def vieneu_files(directory: Path | None) -> tuple[Path, ...]:
     )
 
 
+def vieneu_streaming_files(directory: Path | None) -> tuple[Path, ...]:
+    if directory is None:
+        return ()
+    files = tuple(directory / "codec" / file for file in VIENEU_CODEC_STREAM_FILES)
+    try:
+        return files if all(path.is_file() and path.stat().st_size > 0 for path in files) else ()
+    except OSError:
+        return ()
+
+
 def vieneu_available(directory: Path | None) -> bool:
     files = vieneu_files(directory)
     try:
@@ -236,43 +263,112 @@ def vieneu_voices(directory: Path | None, *, include_downloadable: bool = False)
 class VieNeuPresets:
     """The pinned SDK's ONNX engine with explicit local graph and codec paths."""
 
-    def __init__(self, directory: Path, *, threads: int = 0):
-        import onnxruntime as ort
-        from vieneu._v3_turbo_engine.onnx_runtime_lite import OnnxV3LiteEngine
+    def __init__(self, directory: Path, *, threads: int = 0, phases: dict[str, float] | None = None):
+        phases = {} if phases is None else phases
+        with measure_tts_phase(phases, "sdk_import"):
+            if version("vieneu") != VIENEU_VERSION:
+                raise VieNeuError(f"VieNeu-TTS cần SDK {VIENEU_VERSION}. Hãy chạy download_models.bat -TtsOnly.")
+            import numpy as np
+            import onnxruntime as ort
+            from threadpoolctl import ThreadpoolController
+            from vieneu._v3_turbo_engine.onnx_runtime_lite import OnnxV3LiteEngine
+            from vieneu_utils.core_utils import gaps_to_silence, join_audio_chunks, strip_encoder_pad_frame
+            from vieneu_utils.phonemize_text import normalize_to_chunks_v3_with_gaps, phonemize_text_with_emotions
 
         class OfflinePresetEngine(OnnxV3LiteEngine):
-            # This optional feature only processes user reference recordings.
+            _request_check = None
+            _next_check = 0.0
+
+            # Preset voices need no enrollment graphs or repository lookups.
             def _load_denoiser(self):
                 return None
 
-        ort.disable_telemetry_events()
-        self.engine = OfflinePresetEngine(
-            checkpoint_path=str(directory),
-            onnx_dir=str(directory / "onnx_update"),
-            codec_dir=str(directory / "codec"),
-            threads=threads,
-        )
-        self.presets = {_preset_id(name): value for name, value in _presets()[0].items()}
+            @staticmethod
+            def _fetch(*_args, **_kwargs):
+                raise VieNeuError("VieNeu cần đủ tệp ONNX cục bộ để tạo giọng.")
 
-    def generate(self, text, voice, check=None):
-        import numpy as np
-        from vieneu_utils.core_utils import gaps_to_silence, join_audio_chunks, strip_encoder_pad_frame
-        from vieneu_utils.phonemize_text import normalize_to_chunks_v3_with_gaps
+            def _check_request(self):
+                if self._request_check is not None and (now := perf_counter()) >= self._next_check:
+                    self._next_check = now + 0.15
+                    try:
+                        self._request_check()
+                    except Exception as error:
+                        raise _VieNeuInterruption from error
 
-        preset = self.presets[voice]
-        embedding = np.asarray(preset["speaker_emb"], dtype=np.float32)
-        codes = preset.get("codes")
-        if codes is not None:
-            codes = strip_encoder_pad_frame(np.asarray(codes, dtype=np.int64))
-        chunks, gaps = normalize_to_chunks_v3_with_gaps(text, max_chars=240)
+            def _acoustic_frame(self, *args, **kwargs):
+                self._check_request()
+                return super()._acoustic_frame(*args, **kwargs)
+
+            def _stream_decode(self, *args, **kwargs):
+                self._check_request()
+                return super()._stream_decode(*args, **kwargs)
+
+            def _decode_codes(self, *args, **kwargs):
+                self._check_request()
+                return super()._decode_codes(*args, **kwargs)
+
+        with measure_tts_phase(phases, "onnx_setup"):
+            ort.disable_telemetry_events()
+            self.engine = OfflinePresetEngine(
+                checkpoint_path=str(directory),
+                onnx_dir=str(directory / "onnx_update"),
+                codec_dir=str(directory / "codec"),
+                threads=threads,
+            )
+        source, _ = _presets()
+        self.presets = {_preset_id(name): source[name] for name, *_ in _OFFICIAL_PRESETS if name in source}
+        self.streaming_codec = self.engine.sess_codec_step is not None and bool(self.engine._codec_stream_spec)
+        self._references = {}
+        self._numpy = np
+        self._strip_pad_frame = strip_encoder_pad_frame
+        self._normalize = normalize_to_chunks_v3_with_gaps
+        self._phonemize = phonemize_text_with_emotions
+        self._join = join_audio_chunks
+        self._silences = gaps_to_silence
+        self._blas = ThreadpoolController()
+        limits = [pool["num_threads"] for pool in self._blas.info()
+                  if pool["user_api"] == "blas" and (pool["num_threads"] or 0) > 0]
+        self._blas_threads = min(2, self.engine.ort_intra_op_threads, *limits)
+
+    def generate(self, text, voice, check=None, *, phases: dict[str, float] | None = None):
+        phases = {} if phases is None else phases
+        with measure_tts_phase(phases, "voice_reference"):
+            if voice not in self._references:
+                preset = self.presets[voice]
+                embedding = self._numpy.asarray(preset["speaker_emb"], dtype=self._numpy.float32)
+                codes = preset.get("codes")
+                if codes is not None:
+                    codes = self._strip_pad_frame(self._numpy.asarray(codes, dtype=self._numpy.int64))
+                    codes.setflags(write=False)
+                embedding.setflags(write=False)
+                self._references[voice] = embedding, codes
+            embedding, codes = self._references[voice]
+        with measure_tts_phase(phases, "text_prepare"):
+            chunks, gaps = self._normalize(text, max_chars=240)
         audio = []
-        for chunk in chunks:
-            if check:
-                check()
-            try:
-                audio.append(self.engine.infer(text=chunk, speaker_emb=embedding, ref_codes=codes))
-            except Exception as error:
-                raise VieNeuError("Lỗi suy luận từ mô hình VieNeu cục bộ.") from error
+        self.engine._request_check = check
+        self.engine._next_check = 0.0
+        try:
+            # ORT has its own thread budget. Keep NumPy's small output-head
+            # matrix-vector products from competing with that pool.
+            with self._blas.limit(limits=self._blas_threads, user_api="blas"):
+                for chunk in chunks:
+                    if check:
+                        check()
+                    with measure_tts_phase(phases, "text_prepare"):
+                        phonemes = self._phonemize(chunk)
+                    with measure_tts_phase(phases, "inference"):
+                        try:
+                            audio.append(self.engine.infer(phonemes=phonemes, speaker_emb=embedding, ref_codes=codes))
+                        except _VieNeuInterruption:
+                            raise
+                        except Exception as error:
+                            raise VieNeuError("Lỗi suy luận từ mô hình VieNeu cục bộ.") from error
+        except _VieNeuInterruption as error:
+            raise error.__cause__ from None
+        finally:
+            self.engine._request_check = None
         if not audio:
-            return np.empty(0, dtype=np.float32)
-        return join_audio_chunks(audio, VIENEU_SAMPLE_RATE, silence_ps=gaps_to_silence(gaps))
+            return self._numpy.empty(0, dtype=self._numpy.float32)
+        with measure_tts_phase(phases, "audio_join"):
+            return self._join(audio, VIENEU_SAMPLE_RATE, silence_ps=self._silences(gaps))
