@@ -13,8 +13,10 @@ import os
 from pathlib import Path
 import platform
 from statistics import median
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Thread
 from time import perf_counter
 import wave
 
@@ -29,6 +31,50 @@ PACKAGES = (
     "vieneu", "onnxruntime", "onnxruntime-gpu", "numpy", "sea-g2p", "tokenizers", "soundfile",
     "threadpoolctl", "psutil",
 )
+_WORKER_IMPORT_PROBE = """\
+import faulthandler
+from importlib import import_module
+import os
+import sys
+from threading import Event, Thread
+from time import perf_counter
+
+faulthandler.enable()
+timeout = float(sys.argv[1])
+faulthandler.dump_traceback_later(timeout, exit=True)
+print(f'Python executable={sys.executable!r} prefix={sys.prefix!r} base_prefix={sys.base_prefix!r}', flush=True)
+
+print('Start import backend.worker', flush=True)
+started = perf_counter()
+import_module('backend.worker')
+print(f'End import backend.worker: {perf_counter() - started:.3f} s, '
+      f'preloaded numpy={"numpy" in sys.modules}, onnxruntime={"onnxruntime" in sys.modules}', flush=True)
+
+reading = Event()
+
+def read_control_pipe():
+    reading.set()
+    os.read(sys.stdin.fileno(), 4096)
+
+reader = Thread(target=read_control_pipe, name='tts-probe-control', daemon=True)
+reader.start()
+if not reading.wait(timeout):
+    raise RuntimeError('Control reader failed to start')
+
+for name in sys.argv[2:]:
+    cached = name in sys.modules
+    print(f'Start import {name} (already loaded: {cached})', flush=True)
+    started = perf_counter()
+    module = import_module(name)
+    print(f'End import {name} {module.__version__}: {perf_counter() - started:.3f} s, origin={module.__file__!r}', flush=True)
+    if name == 'onnxruntime':
+        module.disable_telemetry_events()
+
+if not reader.is_alive():
+    raise RuntimeError('Control pipe did not remain open during the probe')
+print('Control pipe was held open throughout imports', flush=True)
+faulthandler.cancel_dump_traceback_later()
+"""
 
 
 @contextmanager
@@ -62,6 +108,47 @@ def check_environment() -> None:
         except PackageNotFoundError:
             installed = "chưa cài"
         logging.info("Thư viện %s %s", name, installed)
+
+
+def check_worker_runtime(timeout: float) -> int:
+    from backend.runtime_logs import stream_process_log
+    from backend.system import CREATE_NO_WINDOW, prepare_child_python
+
+    logger = logging.getLogger("tts-worker-probe")
+    logging.info("So sánh hai tiến trình Python mới · giữ pipe điều khiển mở · giới hạn %.1f giây mỗi lượt", timeout)
+    worker_env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
+    codes = []
+    for modules in (("numpy", "onnxruntime"), ("onnxruntime", "numpy")):
+        label = " → ".join(modules)
+        logging.info("Bắt đầu lượt %s", label)
+        command, environment = prepare_child_python(
+            [sys.executable, "-u", "-c", _WORKER_IMPORT_PROBE, str(timeout), *modules], worker_env,
+        )
+        process = subprocess.Popen(
+            command, cwd=ROOT, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, bufsize=0, creationflags=CREATE_NO_WINDOW,
+        )
+        relay = Thread(target=stream_process_log, args=(process.stdout, logger), daemon=True)
+        code = 1
+        try:
+            relay.start()
+            # Keep stdin open so the child's reader can wait like a resident worker.
+            code = process.wait(timeout=timeout + 3)
+        except subprocess.TimeoutExpired:
+            logging.error("Tiến trình kiểm tra %s vượt giới hạn giám sát", label)
+        finally:
+            try:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+                if relay.ident is not None:
+                    relay.join(timeout=3)
+            finally:
+                process.stdin.close()
+                process.stdout.close()
+        codes.append(code)
+        logging.log(logging.INFO if code == 0 else logging.ERROR, "Lượt %s · mã thoát %d", label, code)
+    return int(any(codes))
 
 
 def check_payload(mode: str, directory: Path, sdk_version: str, files: tuple[Path, ...]) -> dict:
@@ -201,11 +288,17 @@ def main() -> int:
     parser.add_argument("--model-dir", type=Path, help="Ghi đè thư mục mô hình cục bộ.")
     parser.add_argument("--threads", choices=(*map(str, range(1, 9)), "physical"), default="4")
     parser.add_argument("--repeats", type=int, default=1, help="Số lượt Turbo sau lần nạp đầu tiên.")
-    parser.add_argument("--timeout", type=float, default=180, help="Giây trước khi ghi stack trace và thoát tác vụ treo.")
+    parser.add_argument("--timeout", type=float,
+                        help="Giây trước khi ghi stack và thoát. Mặc định 30 khi kiểm tra worker, 180 khi tạo WAV.")
     parser.add_argument("--output", type=Path, help="Tệp WAV đầu ra.")
     parser.add_argument("--profile", type=Path, help="Lưu hồ sơ cProfile nếu lệnh trả quyền điều khiển cho Python.")
-    parser.add_argument("--check-only", action="store_true", help="Chỉ kiểm tra môi trường, preset và các tệp mô hình.")
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--check-only", action="store_true", help="Chỉ kiểm tra môi trường, preset và các tệp mô hình.")
+    checks.add_argument("--check-worker-runtime", action="store_true",
+                        help="So sánh thứ tự import NumPy và ONNX trong hai tiến trình ẩn như worker.")
     args = parser.parse_args()
+    if args.timeout is None:
+        args.timeout = 30 if args.check_worker_runtime else 180
     if not 1 <= args.repeats <= 30 or not 1 <= args.timeout <= 3600:
         parser.error("Cần 1–30 lượt đã nạp và timeout 1–3600 giây.")
     output = (args.output or Path("test_output.wav" if args.engine == "turbo" else "test_nano.wav")).resolve()
@@ -221,6 +314,8 @@ def main() -> int:
         check_environment()
         if profiler:
             profiler.enable()
+        if args.check_worker_runtime:
+            return check_worker_runtime(args.timeout)
         from backend.system import MODELS
         from backend.tts_models import VIENEU_SAMPLE_RATE, VIENEU_VERSION, vieneu_files
 

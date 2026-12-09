@@ -18,6 +18,14 @@ Nano dùng trọng số trên đĩa và chạy trong tiến trình riêng. Lện
 
 Trong website, đối chiếu cùng mã tác vụ giữa log API, worker và `Hồ sơ TTS`. `model_loads: 0` và `model_cache_hits: 1` xác nhận lượt suy luận dùng mô hình đã nạp. `codec_decode` là thời gian MOSS giải mã, được tính cả trong `inference`. Một tác vụ lâu hơn `VIDEO_TTS_TRACE_AFTER_SECONDS` sẽ ghi một stack trace vào log worker. Mặc định là 30 giây. Timeout xử lý dùng cấu hình riêng và giữ nguyên.
 
+Nếu test độc lập tạo được WAV nhưng stack trace của worker dừng ở `_multiarray_umath`, đo hai thứ tự nạp thư viện trong các tiến trình mới dùng cùng cách khởi chạy ẩn và pipe điều khiển của worker.
+
+```powershell
+.\.venv\Scripts\python.exe test_tts.py --check-worker-runtime
+```
+
+Phép đo chạy riêng NumPy trước và ONNX Runtime trước, tối đa 30 giây mỗi lượt theo mặc định. Kết quả ghi đường dẫn thư viện, phiên bản, thời gian nạp và stack trace nếu bị treo. Phép đo chỉ nạp thư viện Python và native, không mở mô hình hoặc kết nối MySQL.
+
 ## Đối chứng Piper
 
 Đo ngày 8/12/2026 trên Linux x86-64, Python 3.12.14, MySQL native 8.0.46, Piper 1.9.0 và ONNX Runtime 1.32.0. Bản trước là commit `e4c8f0b`. Cả hai lượt chạy nối tiếp với giới hạn bốn CPU logic, chế độ `balanced`, một slot worker, cùng trọng số, văn bản và thiết lập. Mỗi yêu cầu tải WAV qua API và kiểm tra mẫu PCM có tín hiệu.

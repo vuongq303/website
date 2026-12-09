@@ -711,9 +711,6 @@ class VietnameseTTS:
 
     def _synthesize_vieneu(self, text: str, voice: str, output: Path, check: Check | None,
                           phases: dict[str, float]) -> None:
-        with measure_tts_phase(phases, "sdk_import"):
-            import numpy as np
-
         threads = inference_threads()
         if configured := os.getenv("VIENEU_CPU_THREADS", "").strip():
             try:
@@ -751,6 +748,9 @@ class VietnameseTTS:
                 if voice not in loaded.value.presets:
                     raise AIError(f"Không tìm thấy giọng VieNeu đã chọn: {voice}.")
                 try:
+                    # The cold loader imports ONNX Runtime before requesting NumPy directly.
+                    import numpy as np
+
                     audio = np.asarray(loaded.value.generate(text, voice, check, phases=phases), dtype=np.float32)
                 except VieNeuError as error:
                     raise AIError(str(error)) from error

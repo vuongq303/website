@@ -290,8 +290,13 @@ class VieNeuPresets:
         with measure_tts_phase(phases, "sdk_import", label="kiểm tra và import SDK ONNX"):
             if version("vieneu") != VIENEU_VERSION:
                 raise VieNeuError(f"VieNeu-TTS cần SDK {VIENEU_VERSION}. Hãy chạy download_models.bat -TtsOnly.")
-            import numpy as np
-            import onnxruntime as ort
+            # Match test_tts.py's CPU preflight, including native DLL load order.
+            with measure_tts_phase(phases, "onnx_runtime_import", label="nạp ONNX Runtime và các thư viện phụ thuộc"):
+                import onnxruntime as ort
+
+            with measure_tts_phase(phases, "numpy_import", label="nạp thư viện NumPy"):
+                import numpy as np
+
             from threadpoolctl import ThreadpoolController
             from vieneu._v3_turbo_engine.onnx_runtime_lite import OnnxV3LiteEngine
             from vieneu_utils.core_utils import gaps_to_silence, join_audio_chunks, strip_encoder_pad_frame
